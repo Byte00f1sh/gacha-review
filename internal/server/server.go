@@ -1,12 +1,14 @@
 package server
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,12 +19,21 @@ import (
 )
 
 type Server struct {
-	app    *bench.App
-	assets fs.FS
+	app          *bench.App
+	assets       fs.FS
+	loopbackOnly bool
+	token        string
 }
 
 func New(app *bench.App, assets fs.FS) *Server {
-	return &Server{app: app, assets: assets}
+	return &Server{app: app, assets: assets, loopbackOnly: true}
+}
+
+// EnableLAN turns on the access token and allows non-loopback Host headers.
+// Reads and writes both require the token.
+func (s *Server) EnableLAN(token string) {
+	s.loopbackOnly = false
+	s.token = token
 }
 
 func (s *Server) Handler() http.Handler {
@@ -63,7 +74,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /styles.css", func(w http.ResponseWriter, r *http.Request) { s.serveAsset(w, r, "styles.css") })
 	mux.HandleFunc("GET /favicon.svg", func(w http.ResponseWriter, r *http.Request) { s.serveAsset(w, r, "favicon.svg") })
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) { s.serveAsset(w, r, "favicon.svg") })
-	return guard(recoverMW(mux))
+	return s.guard(recoverMW(mux))
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -414,7 +425,11 @@ func (s *Server) raw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	rev := ""
+	if im, err := s.app.DB.GetImage(id); err == nil {
+		rev = im.Rev
+	}
+	setMediaCache(w, r, rev)
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
@@ -424,6 +439,7 @@ func (s *Server) thumb(w http.ResponseWriter, r *http.Request) {
 		writeSVG(w, "找不到")
 		return
 	}
+	im, ierr := s.app.DB.GetImage(id)
 	rel, err := s.app.EnsureThumb(id)
 	if err != nil {
 		switch {
@@ -436,7 +452,11 @@ func (s *Server) thumb(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.serveCache(w, r, rel, "thumb.jpg")
+	rev := ""
+	if ierr == nil {
+		rev = im.Rev
+	}
+	s.serveCache(w, r, rel, "thumb.jpg", rev)
 }
 
 func (s *Server) shareThumb(w http.ResponseWriter, r *http.Request) {
@@ -445,18 +465,32 @@ func (s *Server) shareThumb(w http.ResponseWriter, r *http.Request) {
 		writeSVG(w, "无缩略图")
 		return
 	}
-	s.serveCache(w, r, fmt.Sprintf("share-thumbs/%d.jpg", id), "share-thumb.jpg")
+	rel, rev, err := s.app.ShareThumb(id)
+	if err != nil {
+		writeSVG(w, "无缩略图")
+		return
+	}
+	s.serveCache(w, r, rel, "share-thumb.jpg", rev)
 }
 
-func (s *Server) serveCache(w http.ResponseWriter, r *http.Request, rel, name string) {
+func (s *Server) serveCache(w http.ResponseWriter, r *http.Request, rel, name, rev string) {
 	f, fi, err := s.app.OpenCache(rel)
 	if err != nil {
 		writeSVG(w, "无缩略图")
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Cache-Control", "private, max-age=31536000")
+	setMediaCache(w, r, rev)
 	http.ServeContent(w, r, name, fi.ModTime(), f)
+}
+
+func setMediaCache(w http.ResponseWriter, r *http.Request, rev string) {
+	if rev != "" && r.URL.Query().Get("v") == rev {
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		w.Header().Set("ETag", `"`+rev+`"`)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
@@ -573,13 +607,51 @@ func xmlEscape(s string) string {
 	return r.Replace(s)
 }
 
-func guard(next http.Handler) http.Handler {
+func (s *Server) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+		if s.loopbackOnly && !loopbackHost(r.Host) {
+			writeJSON(w, http.StatusForbidden, errBody("拒绝这个 Host"))
+			return
+		}
+		if s.token != "" {
+			if r.Method == http.MethodGet && tokenMatch(r.URL.Query().Get("k"), s.token) {
+				http.SetCookie(w, &http.Cookie{
+					Name:     "gacha_access",
+					Value:    s.token,
+					Path:     "/",
+					HttpOnly: true,
+					SameSite: http.SameSiteLaxMode,
+					MaxAge:   60 * 60 * 24 * 30,
+				})
+				q := r.URL.Query()
+				q.Del("k")
+				dest := r.URL.Path
+				if dest == "" {
+					dest = "/"
+				}
+				if enc := q.Encode(); enc != "" {
+					dest += "?" + enc
+				}
+				http.Redirect(w, r, dest, http.StatusSeeOther)
+				return
+			}
+			if !requestAuthed(r, s.token) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					writeJSON(w, http.StatusUnauthorized, errBody("需要访问口令"))
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "<!doctype html><meta charset=\"utf-8\"><title>抽卡回看台</title><p>需要访问口令。请使用启动时打印的地址打开。</p>")
+				return
+			}
+		}
 		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 			http.Error(w, "cross-site request blocked", http.StatusForbidden)
 			return
@@ -595,6 +667,38 @@ func guard(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func requestAuthed(r *http.Request, token string) bool {
+	if c, err := r.Cookie("gacha_access"); err == nil && tokenMatch(c.Value, token) {
+		return true
+	}
+	const prefix = "Bearer "
+	h := r.Header.Get("Authorization")
+	if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) && tokenMatch(strings.TrimSpace(h[len(prefix):]), token) {
+		return true
+	}
+	return false
+}
+
+func tokenMatch(got, want string) bool {
+	if got == "" || want == "" || len(got) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 func recoverMW(next http.Handler) http.Handler {

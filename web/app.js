@@ -109,7 +109,10 @@
       $("toast-" + opts.id)?.remove();
       node.id = "toast-" + opts.id;
     }
-    if (opts.action) node.append(h("button", { type: "button", class: "btn brass", onclick: () => { node.remove(); opts.onAction && opts.onAction(); } }, opts.action));
+    const actions = opts.actions || (opts.action ? [{ label: opts.action, onAction: opts.onAction }] : []);
+    for (const action of actions) {
+      node.append(h("button", { type: "button", class: "btn brass", onclick: () => { node.remove(); action.onAction && action.onAction(); } }, action.label));
+    }
     $("toastRoot").append(node);
     if (!opts.sticky) setTimeout(() => node.remove(), opts.ms || 3600);
   }
@@ -193,8 +196,9 @@
     if (p.length >= 2 && ((p[0] === '"' && p.endsWith('"')) || (p[0] === "'" && p.endsWith("'")))) p = p.slice(1, -1).trim();
     return p;
   }
-  function thumbURL(im) { return "/api/thumb/" + im.id + "?v=" + (im.mtime || 0); }
-  function rawURL(im) { return "/api/raw/" + im.id + "?v=" + (im.mtime || 0); }
+  function mediaRev(im) { return im && im.rev ? im.rev : (im && im.mtime) || 0; }
+  function thumbURL(im) { return "/api/thumb/" + im.id + "?v=" + encodeURIComponent(mediaRev(im)); }
+  function rawURL(im) { return "/api/raw/" + im.id + "?v=" + encodeURIComponent(mediaRev(im)); }
   function isTyping(el) {
     if (!el) return false;
     const t = el.tagName;
@@ -390,31 +394,32 @@
 
   async function reloadImages() {
     const seq = ++state.loadSeq;
-    const params = new URLSearchParams({ status: state.status, sort: state.sort, limit: "500", q: state.q || "" });
+    return fetchImagePage(seq, true);
+  }
+
+  async function fetchImagePage(seq, reset) {
+    const params = new URLSearchParams({ status: state.status, sort: state.sort, limit: "400", q: state.q || "" });
     if (projectID()) params.set("project_id", String(projectID()));
     if (state.sourceId) params.set("source_id", String(state.sourceId));
+    params.set("offset", reset ? "0" : String(state.items.length));
     try {
-      let offset = 0;
-      let all = [];
-      let total = 0;
-      let first = true;
-      do {
-        params.set("offset", String(offset));
-        const data = await api("/api/images?" + params.toString());
-        if (seq !== state.loadSeq) return;
-        total = data.total;
-        all = all.concat(data.items || []);
-        offset = all.length;
-        for (const im of data.items || []) state.byId.set(im.id, Object.assign({}, state.byId.get(im.id), im));
-        state.items = all.slice();
-        state.total = total;
-        if (first || offset >= total) paintGrid();
-        first = false;
-        if (!data.items || data.items.length === 0) break;
-      } while (all.length < total && all.length < 8000);
-      if (seq === state.loadSeq) paintGrid();
+      const data = await api("/api/images?" + params.toString());
+      if (seq !== state.loadSeq) return;
+      const batch = data.items || [];
+      if (reset) state.items = [];
+      const seen = new Set(state.items.map((im) => im.id));
+      for (const im of batch) {
+        state.byId.set(im.id, Object.assign({}, state.byId.get(im.id), im));
+        if (!seen.has(im.id)) state.items.push(im);
+      }
+      state.total = data.total;
+      paintGrid();
     } catch (e) {
       if (seq !== state.loadSeq) return;
+      if (!reset && state.items.length) {
+        toast(e.message);
+        return;
+      }
       const host = $("gridHost");
       if (host) host.replaceChildren(emptyBlock("没有读出来", e.message, h("button", { type: "button", class: "btn", onclick: () => reloadImages() }, "重试")));
     }
@@ -484,6 +489,27 @@
       state.ro.observe(scroll);
     }
     renderWindow(true);
+    renderLoadMore();
+  }
+
+  function renderLoadMore() {
+    const host = $("gridHost");
+    if (!host) return;
+    const more = state.total > state.items.length;
+    let bar = $("loadMore");
+    if (!more) {
+      bar?.remove();
+      return;
+    }
+    if (!bar) {
+      bar = h("div", { id: "loadMore", class: "load-more" });
+      host.append(bar);
+    }
+    const seq = state.loadSeq;
+    bar.replaceChildren(
+      h("span", { class: "muted" }, "已显示 " + state.items.length + " / " + state.total),
+      h("button", { type: "button", class: "btn", onclick: () => fetchImagePage(seq, false) }, "继续加载"),
+    );
   }
 
   function renderWindow(force) {
@@ -791,9 +817,10 @@
       nextId = nxt && nxt.id !== state.lightbox ? nxt.id : null;
     }
     state.busy = true;
+    let done = [];
     try {
-      await api("/api/images/status", { method: "POST", body: JSON.stringify({ ids, status }) });
-      const idset = new Set(ids);
+      done = await postStatus(ids, status);
+      const idset = new Set(done);
       for (const id of ids) {
         const im = state.byId.get(id);
         if (im) im.status = status;
@@ -808,7 +835,8 @@
       }
       renderDock();
       const label = status === "archived" ? "已标为落选" : status === "rejected" ? "已标为废片" : "已回到待看";
-      toast(label, prev.length ? { action: "撤销", onAction: () => undoStatus(prev) } : null);
+      const donePrev = prev.filter((p) => idset.has(p.id));
+      toast(done.length === ids.length ? label : label + " " + done.length + " 张", donePrev.length ? { action: "撤销", onAction: () => undoStatus(donePrev) } : null);
       if (opt.advance) {
         if (nextId) openLightbox(nextId);
         else closeLightbox();
@@ -819,10 +847,49 @@
       if (state.compareOpen) renderCompare();
       refreshSummary();
     } catch (e) {
-      toast(e.message);
+      const okIDs = e.done || done;
+      const rest = e.rest || ids.filter((id) => !okIDs.includes(id));
+      if (okIDs.length) {
+        const idset = new Set(okIDs);
+        for (const id of okIDs) {
+          const im = state.byId.get(id);
+          if (im) im.status = status;
+          state.selection.delete(id);
+        }
+        state.selVersion++;
+        if (state.view === "review") {
+          const before = state.items.length;
+          state.items = state.items.filter((im) => !idset.has(im.id));
+          state.total = Math.max(0, state.total - (before - state.items.length));
+          paintGrid();
+        }
+        renderDock();
+        refreshSummary();
+      }
+      const donePrev = prev.filter((p) => okIDs.includes(p.id));
+      const actions = [];
+      if (rest.length) actions.push({ label: "重试剩余", onAction: () => applyStatus(rest, status, opt) });
+      if (donePrev.length) actions.push({ label: "撤销已成功", onAction: () => undoStatus(donePrev) });
+      toast((okIDs.length ? "已处理 " + okIDs.length + " 张，" : "") + "还有 " + rest.length + " 张没成功", { sticky: true, actions });
     } finally {
       state.busy = false;
     }
+  }
+
+  async function postStatus(ids, status) {
+    const done = [];
+    for (let i = 0; i < ids.length; i += 500) {
+      const part = ids.slice(i, i + 500);
+      try {
+        await api("/api/images/status", { method: "POST", body: JSON.stringify({ ids: part, status }) });
+        done.push(...part);
+      } catch (e) {
+        e.done = done.slice();
+        e.rest = ids.slice(i);
+        throw e;
+      }
+    }
+    return done;
   }
 
   async function undoStatus(prev) {
@@ -832,12 +899,17 @@
       groups.get(p.status).push(p.id);
     }
     try {
-      for (const [st, ids] of groups) await api("/api/images/status", { method: "POST", body: JSON.stringify({ ids, status: st }) });
+      for (const [st, ids] of groups) await postStatus(ids, st);
       toast("已撤销");
       if (state.view === "review") await reloadImages();
       await refreshSummary();
       if (state.lightbox) openLightbox(state.lightbox);
-    } catch (e) { toast(e.message); }
+    } catch (e) {
+      const finished = new Set(e.done || []);
+      const left = prev.filter((p) => !finished.has(p.id));
+      toast(finished.size ? "撤销了 " + finished.size + " 张，还有 " + left.length + " 张" : (e.message || "撤销失败"), left.length ? { action: "重试剩余", onAction: () => undoStatus(left) } : null);
+      if (state.view === "review") await reloadImages();
+    }
   }
 
   async function shareImage(id) {
@@ -1052,18 +1124,38 @@
   }
 
   async function loadShares() {
+    state.shareItems = [];
+    state.shareTotal = 0;
+    return fetchShares(true);
+  }
+
+  async function fetchShares(reset) {
     const list = $("shareList");
     if (!list) return;
+    const offset = reset ? 0 : (state.shareItems || []).length;
     try {
-      const data = await api("/api/shares?limit=200&offset=0");
-      const items = data.items || [];
-      if (!items.length) {
+      const data = await api("/api/shares?limit=100&offset=" + offset);
+      const batch = data.items || [];
+      if (reset) state.shareItems = [];
+      const seen = new Set((state.shareItems || []).map((sh) => sh.id));
+      for (const sh of batch) if (!seen.has(sh.id)) state.shareItems.push(sh);
+      state.shareTotal = data.total || 0;
+      if (!state.shareItems.length) {
         list.replaceChildren(emptyBlock("还没有分享记录", "在大图里点「分享并复制」。链接会留在这里，方便以后再复制。"));
         return;
       }
-      list.replaceChildren(...items.map(shareRow));
-      if (data.total > items.length) list.append(h("p", { class: "muted" }, "还有更早的记录，当前列出最近 " + items.length + " 条。"));
+      list.replaceChildren(...state.shareItems.map(shareRow));
+      if (state.shareTotal > state.shareItems.length) {
+        list.append(h("div", { class: "load-more" },
+          h("span", { class: "muted" }, "已显示 " + state.shareItems.length + " / " + state.shareTotal),
+          h("button", { type: "button", class: "btn", onclick: () => fetchShares(false) }, "继续加载"),
+        ));
+      }
     } catch (e) {
+      if (!reset && state.shareItems && state.shareItems.length) {
+        toast(e.message);
+        return;
+      }
       list.replaceChildren(emptyBlock("没有读出来", e.message, h("button", { type: "button", class: "btn", onclick: loadShares }, "重试")));
     }
   }
@@ -1075,7 +1167,7 @@
   }
 
   function shareRow(sh) {
-    const thumb = h("img", { src: "/api/shares/" + sh.id + "/thumb", alt: "" });
+    const thumb = h("img", { src: "/api/shares/" + sh.id + "/thumb?v=" + encodeURIComponent(sh.rev || ""), alt: "" });
     thumb.addEventListener("error", () => {
       const ph = h("div", { class: "ph" }, "无图");
       thumb.replaceWith(ph);
@@ -1173,8 +1265,8 @@
             field("Bucket", h("input", { id: "s3_bucket", type: "text", value: s3.bucket || "" })),
           ),
           h("div", { class: "grid-2" },
-            field("Access Key", h("input", { id: "s3_access", type: "text", value: s3.access_key || "", spellcheck: "false" })),
-            field("Secret Key", h("input", { id: "s3_secret", type: "password", value: s3.secret_key || "", spellcheck: "false" })),
+            field("Access Key", h("input", { id: "s3_access", type: "text", value: "", placeholder: s3.access_key_set ? "已保存，留空则不修改" : "", spellcheck: "false" })),
+            field("Secret Key", h("input", { id: "s3_secret", type: "password", value: "", placeholder: s3.secret_key_set ? "已保存，留空则不修改" : "", spellcheck: "false" })),
           ),
           h("div", { class: "grid-2" },
             field("对象前缀", h("input", { id: "s3_prefix", type: "text", value: s3.prefix || "", placeholder: "gacha" })),
@@ -1204,11 +1296,11 @@
     if (http) http.hidden = mode !== "http";
     if (s3) s3.hidden = mode !== "s3";
   }
-  function addKVRow(container, key, value) {
+  function addKVRow(container, key, value, set) {
     if (!container) return;
     const row = h("div", { class: "kv-row" },
       h("input", { class: "k", type: "text", value: key || "", placeholder: "名称", spellcheck: "false" }),
-      h("input", { class: "v", type: "text", value: value || "", placeholder: "值", spellcheck: "false" }),
+      h("input", { class: "v", type: "text", value: value || "", placeholder: set ? "已保存，留空则不修改" : "值", spellcheck: "false" }),
       h("button", { type: "button", class: "btn ghost", onclick: () => row.remove() }, "移除"),
     );
     container.append(row);
@@ -1217,7 +1309,7 @@
     const root = $(id);
     if (!root) return;
     root.replaceChildren();
-    for (const row of rows) addKVRow(root, row.key, row.value);
+    for (const row of rows) addKVRow(root, row.key, row.set ? "" : (row.value || ""), !!row.set);
   }
   function readKV(id) {
     const root = $(id);
@@ -1465,6 +1557,7 @@
       h("div", { class: "dialog wide", role: "dialog", "aria-modal": "true" },
         h("h2", {}, "选择文件夹"),
         h("div", { class: "path" }, data.path || ""),
+        data.notice ? h("p", { class: "muted" }, data.notice) : null,
         h("div", { class: "crumbs" },
           data.parent ? h("button", { type: "button", onclick: () => loadBrowse(data.parent) }, "上一级") : null,
           (data.roots || []).map((r) => h("button", { type: "button", onclick: () => loadBrowse(r.path) }, r.name)),
@@ -1502,7 +1595,7 @@
         h("p", {}, "点击图片打开大图。选择模式、Ctrl/⌘ 点击或 Shift 连选可以一次处理多张。"),
         h("p", {}, "大图里：A 执行左侧动作并切到下一张，X 执行右侧动作，S 分享并复制，C 加入对比，1 看实际像素，Esc 关闭。"),
         h("p", {}, "落选和废片只改分类。分享只上传并记下链接，卡片上不会出现已分享，也不会复制进项目目录。"),
-        h("p", {}, "导出在看图台的工具栏里。它把当前队列或选中的图复制到项目目录，不移动原文件。同名且内容不同会另存，不会覆盖。"),
+        h("p", {}, "导出在看图台的工具栏里。它把当前列表或选中的图复制到项目目录，不移动原文件。同名且内容不同会另存，不会覆盖。"),
         h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: closeHelp }, "知道了")),
       ),
     );

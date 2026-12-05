@@ -2,8 +2,9 @@ package bench
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -79,7 +80,7 @@ func Open(dataDir string) (*App, error) {
 			return http.ErrUseLastResponse
 		},
 	}
-	return &App{
+	app := &App{
 		DB:         d,
 		DataDir:    c.Dir(),
 		cache:      c,
@@ -87,7 +88,12 @@ func Open(dataDir string) (*App, error) {
 		s3Client:   s3Client,
 		kick:       make(chan struct{}, 1),
 		jobs:       make(chan int64, 128),
-	}, nil
+	}
+	if _, err := app.RepairOverlaps(); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
+	return app, nil
 }
 
 func (a *App) Start() {
@@ -251,17 +257,14 @@ func (a *App) AddSource(p string, projectID int64) (db.Source, error) {
 	}
 	absCanon, err := canon(abs)
 	if err != nil {
-		return db.Source{}, ue(400, "找不到这个文件夹")
+		return db.Source{}, explainPath(abs, err)
 	}
 	sources, err := a.DB.ListSources()
 	if err != nil {
 		return db.Source{}, err
 	}
-	for _, s := range sources {
-		sc, err := canon(s.Path)
-		if err == nil && sc == absCanon {
-			return db.Source{}, ue(409, "这个文件夹已经添加过。")
-		}
+	if err := rejectSourceOverlap(abs, absCanon, sources); err != nil {
+		return db.Source{}, err
 	}
 	src, err := a.DB.AddSource(abs, projectID)
 	if db.IsUnique(err) {
@@ -275,13 +278,30 @@ func (a *App) AddSource(p string, projectID int64) (db.Source, error) {
 }
 
 func (a *App) RemoveSource(id int64) error {
-	ids, err := a.DB.DeleteSource(id)
+	sources, err := a.DB.ListSources()
 	if err != nil {
 		return err
 	}
-	for _, imageID := range ids {
-		_ = a.cache.Remove(fmt.Sprintf("thumbs/%d.jpg", imageID))
-		_ = a.cache.Remove(fmt.Sprintf("thumbs/%d.fail", imageID))
+	keys, err := a.DB.ImageKeys(id, 0)
+	if err != nil {
+		return err
+	}
+	var gone []db.ImageKey
+	for _, k := range keys {
+		next, ok := deepestSource(k.Path, sources, id)
+		if !ok {
+			gone = append(gone, k)
+			continue
+		}
+		if err := a.DB.ReassignImage(k.ID, next.ID, next.ProjectID); err != nil {
+			return err
+		}
+	}
+	if _, err := a.DB.DeleteSource(id); err != nil {
+		return err
+	}
+	for _, k := range gone {
+		a.forgetThumb(k.ID, k.Rev)
 	}
 	a.noteChange()
 	return nil
@@ -295,16 +315,20 @@ func (a *App) ClearMissing(projectID int64) (int, error) {
 		}
 		projectID = active.ID
 	}
-	ids, err := a.DB.MissingIDs(projectID)
+	keys, err := a.DB.ImageKeys(0, projectID)
 	if err != nil {
 		return 0, err
 	}
+	var ids []int64
+	for _, k := range keys {
+		if !k.Missing {
+			continue
+		}
+		ids = append(ids, k.ID)
+		a.forgetThumb(k.ID, k.Rev)
+	}
 	if err := a.DB.DeleteIDs(ids); err != nil {
 		return 0, err
-	}
-	for _, id := range ids {
-		_ = a.cache.Remove(fmt.Sprintf("thumbs/%d.jpg", id))
-		_ = a.cache.Remove(fmt.Sprintf("thumbs/%d.fail", id))
 	}
 	if len(ids) > 0 {
 		a.noteChange()
@@ -387,19 +411,49 @@ func (a *App) Share(ctx context.Context, id int64) (db.Share, error) {
 	}
 	if rel, err := a.EnsureThumb(img.ID); err == nil {
 		if b, err := a.cache.Read(rel); err == nil {
-			_ = a.cache.Write(shareThumbRel(sh.ID), b)
+			_ = a.cache.Write(shareThumbRel(sh.ID, sh.Rev), b)
 		}
 	}
 	return sh, nil
 }
 
-func shareThumbRel(id int64) string { return fmt.Sprintf("share-thumbs/%d.jpg", id) }
+func (a *App) ShareThumb(id int64) (string, string, error) {
+	sh, err := a.DB.GetShare(id)
+	if err != nil {
+		return "", "", err
+	}
+	return shareThumbRel(sh.ID, sh.Rev), sh.Rev, nil
+}
+
+func (a *App) LANToken() (string, error) {
+	v, ok, err := a.DB.GetSetting("lan_token")
+	if err != nil {
+		return "", err
+	}
+	if ok && len(v) >= 32 {
+		return v, nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(buf)
+	if err := a.DB.SetSetting("lan_token", tok); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
 
 func (a *App) DeleteShare(id int64) error {
+	sh, err := a.DB.GetShare(id)
+	if err != nil {
+		return err
+	}
 	if err := a.DB.DeleteShare(id); err != nil {
 		return err
 	}
-	_ = a.cache.Remove(shareThumbRel(id))
+	_ = a.cache.Remove(shareThumbRel(sh.ID, sh.Rev))
+	_ = a.cache.Remove(shareThumbRel(sh.ID, ""))
 	return nil
 }
 
@@ -484,7 +538,7 @@ func cleanExistingDir(p string) (string, error) {
 	abs = filepath.Clean(abs)
 	fi, err := os.Stat(abs)
 	if err != nil {
-		return "", ue(400, "找不到这个文件夹")
+		return "", explainPath(abs, err)
 	}
 	if !fi.IsDir() {
 		return "", ue(400, "这不是文件夹")

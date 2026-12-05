@@ -78,7 +78,7 @@ func (a *App) CreateProject(name, dir string) (db.Project, error) {
 	}
 	key, err := canon(abs)
 	if err != nil {
-		return db.Project{}, ue(400, "找不到这个文件夹")
+		return db.Project{}, explainPath(abs, err)
 	}
 	if existing, ok, err := a.DB.FindProjectByDirKey(key); err != nil {
 		return db.Project{}, err
@@ -109,7 +109,7 @@ func (a *App) OpenProject(dir, name string) (db.Project, error) {
 	}
 	key, err := canon(abs)
 	if err != nil {
-		return db.Project{}, ue(400, "找不到这个文件夹")
+		return db.Project{}, explainPath(abs, err)
 	}
 	if existing, ok, err := a.DB.FindProjectByDirKey(key); err != nil {
 		return db.Project{}, err
@@ -152,13 +152,15 @@ func (a *App) RenameProject(id int64, name string) (db.Project, error) {
 }
 
 func (a *App) DeleteProject(id int64) error {
-	ids, err := a.DB.DeleteProject(id)
+	keys, err := a.imageKeysForProject(id)
 	if err != nil {
 		return err
 	}
-	for _, imageID := range ids {
-		_ = a.cache.Remove(thumbRel(imageID))
-		_ = a.cache.Remove(thumbFailRel(imageID))
+	if _, err := a.DB.DeleteProject(id); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		a.forgetThumb(k.ID, k.Rev)
 	}
 	active, err := a.ActiveProject()
 	if err != nil {
@@ -420,10 +422,10 @@ func prepareProjectDir(dir string, create bool) (string, bool, error) {
 		return abs, false, nil
 	}
 	if !os.IsNotExist(err) {
-		return "", false, ue(400, "无法读取这个文件夹")
+		return "", false, explainPath(abs, err)
 	}
 	if !create {
-		return "", false, ue(400, "找不到这个文件夹")
+		return "", false, explainPath(abs, err)
 	}
 	if err := ensureProjectDir(abs); err != nil {
 		return "", false, err
@@ -463,10 +465,36 @@ func folderBase(p string) string {
 	return base
 }
 
+func (a *App) imageKeysForProject(id int64) ([]db.ImageKey, error) {
+	seen := map[int64]db.ImageKey{}
+	keys, err := a.DB.ImageKeys(0, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		seen[k.ID] = k
+	}
+	sources, err := a.DB.ListProjectSources(id)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range sources {
+		more, err := a.DB.ImageKeys(s.ID, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range more {
+			seen[k.ID] = k
+		}
+	}
+	out := make([]db.ImageKey, 0, len(seen))
+	for _, k := range seen {
+		out = append(out, k)
+	}
+	return out, nil
+}
+
 func dirMissing(p string) bool {
 	fi, err := os.Stat(p)
 	return err != nil || !fi.IsDir()
 }
-
-func thumbRel(id int64) string     { return "thumbs/" + strconv.FormatInt(id, 10) + ".jpg" }
-func thumbFailRel(id int64) string { return "thumbs/" + strconv.FormatInt(id, 10) + ".fail" }

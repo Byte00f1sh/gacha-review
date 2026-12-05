@@ -3,7 +3,9 @@
 package db
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -77,7 +79,18 @@ type Image struct {
 	UpdatedAt  int64  `json:"updated_at"`
 	Prompt     string `json:"prompt,omitempty"`
 	HasPrompt  bool   `json:"has_prompt"`
+	Rev        string `json:"rev,omitempty"`
 	ThumbFor   int64  `json:"-"`
+}
+
+// ImageKey identifies an indexed file without loading its metadata.
+type ImageKey struct {
+	ID        int64
+	SourceID  int64
+	ProjectID int64
+	Path      string
+	Rev       string
+	Missing   bool
 }
 
 type ImageHead struct {
@@ -106,6 +119,7 @@ type Share struct {
 	Height       int    `json:"height"`
 	HostName     string `json:"host_name"`
 	CreatedAt    int64  `json:"created_at"`
+	Rev          string `json:"rev,omitempty"`
 }
 
 type ListQuery struct {
@@ -171,6 +185,53 @@ func (d *DB) migrate() error {
 		}
 		if _, err := d.sql.Exec(`PRAGMA user_version = 2`); err != nil {
 			return err
+		}
+	}
+	if ver < 3 {
+		if err := execScript(d.sql, schemaV3); err != nil {
+			return err
+		}
+		if err := d.backfillRev(); err != nil {
+			return err
+		}
+		if _, err := d.sql.Exec(`PRAGMA user_version = 3`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newRev() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func (d *DB) backfillRev() error {
+	for _, table := range []string{"images", "share_links"} {
+		rows, err := d.sql.Query(`SELECT id FROM ` + table + ` WHERE rev IS NULL OR rev = ''`)
+		if err != nil {
+			return err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := d.sql.Exec(`UPDATE `+table+` SET rev = ? WHERE id = ? AND (rev IS NULL OR rev = '')`, newRev(), id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -254,6 +315,11 @@ ALTER TABLE images ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELE
 CREATE INDEX IF NOT EXISTS idx_sources_project ON sources(project_id);
 
 CREATE INDEX IF NOT EXISTS idx_images_project_status ON images(project_id, status, mtime_ms DESC, id DESC);
+`
+
+const schemaV3 = `
+ALTER TABLE images ADD COLUMN rev TEXT NOT NULL DEFAULT '';
+ALTER TABLE share_links ADD COLUMN rev TEXT NOT NULL DEFAULT '';
 `
 
 func (d *DB) AddSource(path string, projectID int64) (Source, error) {
@@ -403,10 +469,11 @@ func (d *DB) InsertImage(in NewImage) (int64, error) {
 	if in.ProjectID > 0 {
 		pid = in.ProjectID
 	}
+	rev := newRev()
 	res, err := d.sql.Exec(`
-		INSERT INTO images(source_id, project_id, path, filename, ext, size, mtime_ms, width, height, prompt, status, missing, thumb_mtime_ms, added_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-		in.SourceID, pid, in.Path, in.Filename, in.Ext, in.Size, in.Mtime, in.Width, in.Height, in.Prompt, StatusUnreviewed, now, now)
+		INSERT INTO images(source_id, project_id, path, filename, ext, size, mtime_ms, width, height, prompt, status, missing, thumb_mtime_ms, added_at, updated_at, rev)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+		in.SourceID, pid, in.Path, in.Filename, in.Ext, in.Size, in.Mtime, in.Width, in.Height, in.Prompt, StatusUnreviewed, now, now, rev)
 	if err != nil {
 		return 0, err
 	}
@@ -509,7 +576,7 @@ func (d *DB) ListImages(q ListQuery) ([]Image, int, error) {
 	listArgs := append(append([]any{}, args...), limit, q.Offset)
 	rows, err := d.sql.Query(`
 		SELECT i.id, i.source_id, COALESCE(i.project_id, 0), i.filename, i.ext, i.size, i.mtime_ms, i.width, i.height,
-			i.status, i.missing, i.added_at, i.updated_at,
+			i.status, i.missing, i.added_at, i.updated_at, i.rev,
 			CASE WHEN i.prompt <> '' THEN 1 ELSE 0 END
 		FROM images i
 		WHERE `+whereSQL+`
@@ -549,7 +616,7 @@ func scanListImage(s scanner) (Image, error) {
 	var im Image
 	var missing, has int
 	err := s.Scan(&im.ID, &im.SourceID, &im.ProjectID, &im.Filename, &im.Ext, &im.Size, &im.Mtime, &im.Width, &im.Height,
-		&im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &has)
+		&im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Rev, &has)
 	im.Missing = missing == 1
 	im.HasPrompt = has == 1
 	return im, err
@@ -558,14 +625,14 @@ func scanListImage(s scanner) (Image, error) {
 func (d *DB) GetImage(id int64) (Image, error) {
 	row := d.sql.QueryRow(`
 		SELECT i.id, i.source_id, COALESCE(i.project_id, 0), s.path, i.path, i.filename, i.ext, i.size, i.mtime_ms, i.width, i.height,
-			i.status, i.missing, i.added_at, i.updated_at, i.prompt, i.thumb_mtime_ms
+			i.status, i.missing, i.added_at, i.updated_at, i.prompt, i.thumb_mtime_ms, i.rev
 		FROM images i
 		JOIN sources s ON s.id = i.source_id
 		WHERE i.id = ?`, id)
 	var im Image
 	var missing int
 	err := row.Scan(&im.ID, &im.SourceID, &im.ProjectID, &im.SourcePath, &im.Path, &im.Filename, &im.Ext, &im.Size, &im.Mtime,
-		&im.Width, &im.Height, &im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Prompt, &im.ThumbFor)
+		&im.Width, &im.Height, &im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Prompt, &im.ThumbFor, &im.Rev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Image{}, ErrNotFound
 	}
@@ -688,10 +755,13 @@ func (d *DB) AddShare(s Share) (Share, error) {
 	if s.ImageID > 0 {
 		img = s.ImageID
 	}
+	if s.Rev == "" {
+		s.Rev = newRev()
+	}
 	res, err := d.sql.Exec(`
-		INSERT INTO share_links(image_id, url, filename, original_path, width, height, host_name, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		img, s.URL, s.Filename, s.OriginalPath, s.Width, s.Height, s.HostName, s.CreatedAt)
+		INSERT INTO share_links(image_id, url, filename, original_path, width, height, host_name, created_at, rev)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		img, s.URL, s.Filename, s.OriginalPath, s.Width, s.Height, s.HostName, s.CreatedAt, s.Rev)
 	if err != nil {
 		return Share{}, err
 	}
@@ -715,7 +785,7 @@ func (d *DB) ListShares(offset, limit int) ([]Share, int, error) {
 		offset = 0
 	}
 	rows, err := d.sql.Query(`
-		SELECT id, image_id, url, filename, original_path, width, height, host_name, created_at
+		SELECT id, image_id, url, filename, original_path, width, height, host_name, created_at, rev
 		FROM share_links ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, 0, err
@@ -735,7 +805,7 @@ func (d *DB) ListShares(offset, limit int) ([]Share, int, error) {
 func scanShare(s scanner) (Share, error) {
 	var sh Share
 	var img sql.NullInt64
-	err := s.Scan(&sh.ID, &img, &sh.URL, &sh.Filename, &sh.OriginalPath, &sh.Width, &sh.Height, &sh.HostName, &sh.CreatedAt)
+	err := s.Scan(&sh.ID, &img, &sh.URL, &sh.Filename, &sh.OriginalPath, &sh.Width, &sh.Height, &sh.HostName, &sh.CreatedAt, &sh.Rev)
 	if img.Valid {
 		sh.ImageID = img.Int64
 	}
@@ -985,6 +1055,98 @@ func (d *DB) ListImageIDs(projectID int64, status string, limit int) ([]int64, e
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+func (d *DB) GetShare(id int64) (Share, error) {
+	row := d.sql.QueryRow(`
+		SELECT id, image_id, url, filename, original_path, width, height, host_name, created_at, rev
+		FROM share_links WHERE id = ?`, id)
+	sh, err := scanShare(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Share{}, ErrNotFound
+	}
+	return sh, err
+}
+
+func (d *DB) ImageKeys(sourceID, projectID int64) ([]ImageKey, error) {
+	q := `SELECT id, source_id, COALESCE(project_id, 0), path, rev, missing FROM images WHERE 1=1`
+	var args []any
+	if sourceID != 0 {
+		q += ` AND source_id = ?`
+		args = append(args, sourceID)
+	}
+	if projectID != 0 {
+		q += ` AND project_id = ?`
+		args = append(args, projectID)
+	}
+	rows, err := d.sql.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ImageKey
+	for rows.Next() {
+		var k ImageKey
+		var missing int
+		if err := rows.Scan(&k.ID, &k.SourceID, &k.ProjectID, &k.Path, &k.Rev, &missing); err != nil {
+			return nil, err
+		}
+		k.Missing = missing == 1
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) ReassignImage(id, sourceID, projectID int64) error {
+	var pid any
+	if projectID > 0 {
+		pid = projectID
+	}
+	res, err := d.sql.Exec(`UPDATE images SET source_id = ?, project_id = ?, updated_at = ? WHERE id = ?`, sourceID, pid, time.Now().UnixMilli(), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// InsertImageAt writes a row at a chosen id. Tests use it to simulate SQLite rowid reuse.
+func (d *DB) InsertImageAt(id int64, in NewImage) error {
+	now := time.Now().UnixMilli()
+	var pid any
+	if in.ProjectID > 0 {
+		pid = in.ProjectID
+	}
+	_, err := d.sql.Exec(`
+		INSERT INTO images(id, source_id, project_id, path, filename, ext, size, mtime_ms, width, height, prompt, status, missing, thumb_mtime_ms, added_at, updated_at, rev)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+		id, in.SourceID, pid, in.Path, in.Filename, in.Ext, in.Size, in.Mtime, in.Width, in.Height, in.Prompt, StatusUnreviewed, now, now, newRev())
+	return err
+}
+
+// InsertShareAt writes a share row at a chosen id. Tests use it to simulate rowid reuse.
+func (d *DB) InsertShareAt(id int64, s Share) error {
+	var img any
+	if s.ImageID > 0 {
+		img = s.ImageID
+	}
+	if s.Rev == "" {
+		s.Rev = newRev()
+	}
+	if s.CreatedAt == 0 {
+		s.CreatedAt = time.Now().UnixMilli()
+	}
+	_, err := d.sql.Exec(`
+		INSERT INTO share_links(id, image_id, url, filename, original_path, width, height, host_name, created_at, rev)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, img, s.URL, s.Filename, s.OriginalPath, s.Width, s.Height, s.HostName, s.CreatedAt, s.Rev)
+	return err
 }
 
 func likeWrap(s string) string {

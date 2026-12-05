@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,30 +20,57 @@ type BrowseResult struct {
 	Dirs      []DirItem `json:"dirs"`
 	Roots     []DirItem `json:"roots"`
 	Truncated bool      `json:"truncated"`
+	Notice    string    `json:"notice,omitempty"`
 }
 
 func Browse(path string) (BrowseResult, error) {
 	path = strings.TrimSpace(path)
+	return browseAt(path, path == "")
+}
+
+func browseAt(path string, implicit bool) (BrowseResult, error) {
 	if path == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			path = string(os.PathSeparator)
-		} else {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			path = home
+		} else {
+			path = string(os.PathSeparator)
 		}
 	}
+	res, err := readDir(path)
+	if err == nil {
+		return res, nil
+	}
+	if !implicit {
+		return BrowseResult{}, explainPath(path, err)
+	}
+	log.Printf("browse %s: %v", path, err)
+	for _, root := range listRoots() {
+		if norm(filepath.Clean(root.Path)) == norm(filepath.Clean(path)) {
+			continue
+		}
+		if alt, err2 := readDir(root.Path); err2 == nil {
+			return alt, nil
+		}
+	}
+	return BrowseResult{Roots: listRoots(), Notice: pathMessage(path, err)}, nil
+}
+
+func readDir(path string) (BrowseResult, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return BrowseResult{}, ue(400, "路径无法识别")
+		return BrowseResult{}, err
 	}
 	abs = filepath.Clean(abs)
 	fi, err := os.Stat(abs)
-	if err != nil || !fi.IsDir() {
-		return BrowseResult{}, ue(400, "打不开这个文件夹")
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	if !fi.IsDir() {
+		return BrowseResult{}, errNotDir
 	}
 	entries, err := os.ReadDir(abs)
 	if err != nil {
-		return BrowseResult{}, ue(400, "没有权限打开这个文件夹")
+		return BrowseResult{}, err
 	}
 	dirs := []DirItem{}
 	truncated := false

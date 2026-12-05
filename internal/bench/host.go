@@ -10,6 +10,7 @@ import (
 type KV struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
+	Set   bool   `json:"set,omitempty"`
 }
 
 type HTTPConfig struct {
@@ -21,15 +22,17 @@ type HTTPConfig struct {
 }
 
 type S3Config struct {
-	Endpoint   string `json:"endpoint"`
-	Region     string `json:"region"`
-	Bucket     string `json:"bucket"`
-	AccessKey  string `json:"access_key"`
-	SecretKey  string `json:"secret_key"`
-	Prefix     string `json:"prefix"`
-	PublicBase string `json:"public_base"`
-	PathStyle  bool   `json:"path_style"`
-	ACL        string `json:"acl"`
+	Endpoint     string `json:"endpoint"`
+	Region       string `json:"region"`
+	Bucket       string `json:"bucket"`
+	AccessKey    string `json:"access_key"`
+	SecretKey    string `json:"secret_key"`
+	AccessKeySet bool   `json:"access_key_set,omitempty"`
+	SecretKeySet bool   `json:"secret_key_set,omitempty"`
+	Prefix       string `json:"prefix"`
+	PublicBase   string `json:"public_base"`
+	PathStyle    bool   `json:"path_style"`
+	ACL          string `json:"acl"`
 }
 
 type HostConfig struct {
@@ -124,11 +127,11 @@ func checkHTTPURL(raw string) error {
 	return nil
 }
 
-func (a *App) Settings() (SettingsView, error) {
+func (a *App) loadHost() (HostConfig, error) {
 	cfg := emptyHost()
 	raw, ok, err := a.DB.GetSetting("host")
 	if err != nil {
-		return SettingsView{}, err
+		return HostConfig{}, err
 	}
 	if ok {
 		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -136,7 +139,68 @@ func (a *App) Settings() (SettingsView, error) {
 		}
 	}
 	cfg.normalize()
-	return SettingsView{Version: Version, DataDir: a.DataDir, Host: cfg}, nil
+	return cfg, nil
+}
+
+func (a *App) Settings() (SettingsView, error) {
+	cfg, err := a.loadHost()
+	if err != nil {
+		return SettingsView{}, err
+	}
+	return SettingsView{Version: Version, DataDir: a.DataDir, Host: redactHost(cfg)}, nil
+}
+
+func redactHost(c HostConfig) HostConfig {
+	c.S3.AccessKeySet = strings.TrimSpace(c.S3.AccessKey) != ""
+	c.S3.SecretKeySet = strings.TrimSpace(c.S3.SecretKey) != ""
+	c.S3.AccessKey = ""
+	c.S3.SecretKey = ""
+	c.HTTP.Headers = redactKV(c.HTTP.Headers)
+	c.HTTP.Fields = redactKV(c.HTTP.Fields)
+	return c
+}
+
+func redactKV(in []KV) []KV {
+	if len(in) == 0 {
+		return []KV{}
+	}
+	out := make([]KV, len(in))
+	for i, kv := range in {
+		out[i] = KV{Key: kv.Key, Set: strings.TrimSpace(kv.Value) != ""}
+	}
+	return out
+}
+
+func mergeHost(prev, next HostConfig) HostConfig {
+	if strings.TrimSpace(next.S3.AccessKey) == "" {
+		next.S3.AccessKey = prev.S3.AccessKey
+	}
+	if strings.TrimSpace(next.S3.SecretKey) == "" {
+		next.S3.SecretKey = prev.S3.SecretKey
+	}
+	next.HTTP.Headers = mergeKV(prev.HTTP.Headers, next.HTTP.Headers)
+	next.HTTP.Fields = mergeKV(prev.HTTP.Fields, next.HTTP.Fields)
+	next.S3.AccessKeySet = false
+	next.S3.SecretKeySet = false
+	return next
+}
+
+func mergeKV(prev, next []KV) []KV {
+	old := map[string]string{}
+	for _, kv := range prev {
+		if _, ok := old[kv.Key]; !ok {
+			old[kv.Key] = kv.Value
+		}
+	}
+	for i := range next {
+		next[i].Set = false
+		if strings.TrimSpace(next[i].Value) == "" {
+			if v, ok := old[next[i].Key]; ok {
+				next[i].Value = v
+			}
+		}
+	}
+	return next
 }
 
 func (a *App) SaveHost(c HostConfig) error {
@@ -145,6 +209,12 @@ func (a *App) SaveHost(c HostConfig) error {
 	default:
 		return ue(400, "不认识的图床类型。")
 	}
+	prev, err := a.loadHost()
+	if err != nil {
+		return err
+	}
+	c.normalize()
+	c = mergeHost(prev, c)
 	c.normalize()
 	if c.HTTP.UploadURL != "" {
 		if err := checkHTTPURL(c.HTTP.UploadURL); err != nil {
@@ -169,11 +239,7 @@ func (a *App) SaveHost(c HostConfig) error {
 }
 
 func (a *App) hostConfig() (HostConfig, error) {
-	view, err := a.Settings()
-	if err != nil {
-		return HostConfig{}, err
-	}
-	return view.Host, nil
+	return a.loadHost()
 }
 
 func safeFieldName(s string) string {

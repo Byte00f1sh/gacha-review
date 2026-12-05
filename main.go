@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -50,9 +51,20 @@ func main() {
 		_ = app.Close()
 		log.Fatal(err)
 	}
+	h := server.New(app, assets)
+	open := displayURL(*addr)
+	if !isLoopback(*addr) {
+		tok, err := app.LANToken()
+		if err != nil {
+			_ = app.Close()
+			log.Fatal(err)
+		}
+		h.EnableLAN(tok)
+		open += "/?k=" + url.QueryEscape(tok)
+	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           server.New(app, assets).Handler(),
+		Handler:           h.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -62,10 +74,10 @@ func main() {
 	}()
 
 	log.Printf("抽卡回看台 %s", bench.Version)
-	log.Printf("打开  %s", displayURL(*addr))
+	log.Printf("打开  %s", open)
 	log.Printf("数据  %s", app.DataDir)
 	if !isLoopback(*addr) {
-		log.Printf("当前监听不在回环地址上，同一网络里的其他设备可以访问这台回看台。")
+		log.Printf("当前监听不在回环地址上。没有启动日志里的口令，不能读图、改分类或看到图床设置。")
 	}
 
 	stop := make(chan os.Signal, 1)
