@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" fill="#12110f"/>
+  <rect x="3.5" y="3.5" width="25" height="25" fill="none" stroke="#e36a45" stroke-width="1.5"/>
+  <text x="16" y="22" text-anchor="middle" font-size="16" fill="#e36a45" font-family="serif">看</text>
+</svg>

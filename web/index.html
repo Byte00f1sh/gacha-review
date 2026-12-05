@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>抽卡回看台</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="header">
+      <div class="brand">
+        <div class="seal" aria-hidden="true">看</div>
+        <div>
+          <div class="brand-name">抽卡回看台</div>
+          <div class="sub">索引在库，原图留在原地</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="scanState" class="scan-state"></span>
+        <button id="helpBtn" class="btn ghost" type="button">快捷键</button>
+        <button id="scanBtn" class="btn" type="button">扫描</button>
+      </div>
+    </header>
+    <div class="body">
+      <nav id="nav" aria-label="分类"></nav>
+      <main id="main"></main>
+    </div>
+  </div>
+  <div id="dock"></div>
+  <div id="toastRoot"></div>
+  <div id="modalRoot"></div>
+  <noscript><p class="noscript">需要启用 JavaScript 才能使用回看台。</p></noscript>
+  <script src="/app.js"></script>
+</body>
+</html>
