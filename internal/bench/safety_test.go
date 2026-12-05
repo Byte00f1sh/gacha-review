@@ -55,8 +55,16 @@ func TestNoUserFileMutations(t *testing.T) {
 			if id.Name == "ioutil" {
 				bad = append(bad, slash+" ioutil")
 			}
-			if id.Name == "os" && mutating[sel.Sel.Name] && !strings.HasSuffix(slash, "internal/bench/cache.go") {
-				bad = append(bad, slash+": os."+sel.Sel.Name)
+			// cache.go writes the app data directory. export.go creates a project
+			// folder and copies into it on explicit export; it must not gain
+			// RemoveAll or Rename, which could move or wipe a source tree.
+			if id.Name == "os" && mutating[sel.Sel.Name] {
+				switch {
+				case strings.HasSuffix(slash, "internal/bench/cache.go"):
+				case strings.HasSuffix(slash, "internal/bench/export.go") && exportWriteOK(sel.Sel.Name):
+				default:
+					bad = append(bad, slash+": os."+sel.Sel.Name)
+				}
 			}
 			return true
 		})
@@ -67,6 +75,15 @@ func TestNoUserFileMutations(t *testing.T) {
 	}
 	if len(bad) > 0 {
 		t.Fatalf("file mutations must stay inside cache.go:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func exportWriteOK(name string) bool {
+	switch name {
+	case "Mkdir", "OpenFile", "Remove":
+		return true
+	default:
+		return false
 	}
 }
 

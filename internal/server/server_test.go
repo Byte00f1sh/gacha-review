@@ -36,8 +36,10 @@ func TestReviewFlowDoesNotTouchSourceFiles(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(src, "linked.png")); err != nil {
 		t.Fatal(err)
 	}
+	proj := t.TempDir()
 	beforeSrc := snapshot(t, src)
 	beforeOut := snapshot(t, outside)
+	beforeProj := snapshot(t, proj)
 
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Token") != "s3cret" {
@@ -68,7 +70,8 @@ func TestReviewFlowDoesNotTouchSourceFiles(t *testing.T) {
 	defer host.Close()
 
 	ts, app := startApp(t)
-	postOK(t, ts.URL+"/api/sources", `{"path":`+jsonString(src)+`}`)
+	pid := createProject(t, ts.URL, "回看", proj)
+	postOK(t, ts.URL+"/api/sources", fmt.Sprintf(`{"path":%s,"project_id":%d}`, jsonString(src), pid))
 	app.ScanNow(context.Background())
 
 	list := getJSON(t, ts.URL+"/api/images?status=unreviewed&limit=50")
@@ -158,6 +161,9 @@ func TestReviewFlowDoesNotTouchSourceFiles(t *testing.T) {
 	if got := snapshot(t, outside); !sameSnap(beforeOut, got) {
 		t.Fatalf("outside files changed")
 	}
+	if got := snapshot(t, proj); !sameSnap(beforeProj, got) {
+		t.Fatalf("project directory changed before export\nbefore %#v\nafter %#v", beforeProj, got)
+	}
 
 	if err := os.Remove(bPath); err != nil {
 		t.Fatal(err)
@@ -171,12 +177,12 @@ func TestReviewFlowDoesNotTouchSourceFiles(t *testing.T) {
 	if !strings.HasPrefix(beforeSrc["keep.png"], hex.EncodeToString(digest[:])) {
 		t.Fatal("keep.png content changed")
 	}
-	cleared := postJSON(t, ts.URL+"/api/images/clear-missing", "")
-	if int(cleared["cleared"].(float64)) < 1 {
-		t.Fatalf("cleared %#v", cleared)
+	kept := getJSON(t, ts.URL+"/api/images?status=rejected")
+	if len(kept["items"].([]any)) != 1 {
+		t.Fatalf("失联 row was deleted: %#v", kept)
 	}
 	if _, err := os.Stat(aPath); err != nil {
-		t.Fatal("clearing the index removed the remaining file")
+		t.Fatal("scan removed the remaining file")
 	}
 	srcRes, err := http.Get(ts.URL + "/api/sources")
 	if err != nil {
@@ -232,7 +238,9 @@ func TestRejectsPathOutsideSource(t *testing.T) {
 	t.Cleanup(func() { _ = app.Close() })
 	ts := httptest.NewServer(New(app, fstest.MapFS{}).Handler())
 	t.Cleanup(ts.Close)
-	postOK(t, ts.URL+"/api/sources", `{"path":`+jsonString(src)+`}`)
+	proj := t.TempDir()
+	pid := createProject(t, ts.URL, "回看", proj)
+	postOK(t, ts.URL+"/api/sources", fmt.Sprintf(`{"path":%s,"project_id":%d}`, jsonString(src), pid))
 	app.ScanNow(context.Background())
 	list := getJSON(t, ts.URL+"/api/images?status=unreviewed")
 	id := int(list["items"].([]any)[0].(map[string]any)["id"].(float64))
@@ -335,6 +343,16 @@ func getJSON(t *testing.T, url string) map[string]any {
 		t.Fatalf("GET %s status %d body %s", url, res.StatusCode, b)
 	}
 	return out
+}
+
+func createProject(t *testing.T, base, name, dir string) int64 {
+	t.Helper()
+	res := postJSON(t, base+"/api/projects", fmt.Sprintf(`{"name":%s,"dir":%s}`, jsonString(name), jsonString(dir)))
+	id, ok := res["id"].(float64)
+	if !ok || id <= 0 {
+		t.Fatalf("create project: %#v", res)
+	}
+	return int64(id)
 }
 
 func jsonString(s string) string {

@@ -36,8 +36,8 @@ func (a *App) ensureThumb(id int64) (string, error) {
 	if img.Missing {
 		return "", ErrMissing
 	}
-	rel := fmt.Sprintf("thumbs/%d.jpg", id)
-	failRel := fmt.Sprintf("thumbs/%d.fail", id)
+	rel := thumbRel(id, img.Rev)
+	failRel := thumbFailRel(id, img.Rev)
 	if img.ThumbFor == img.Mtime && img.Mtime != 0 {
 		if _, err := a.cache.Stat(rel); err == nil {
 			return rel, nil
@@ -82,6 +82,48 @@ func (a *App) ensureThumb(id int64) (string, error) {
 	ow, oh := decoded.Bounds().Dx(), decoded.Bounds().Dy()
 	_ = a.DB.SetThumb(id, ow, oh, img.Mtime)
 	return rel, nil
+}
+
+func safeRev(rev string) string {
+	if len(rev) < 8 || len(rev) > 64 {
+		return ""
+	}
+	for _, c := range rev {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F':
+		default:
+			return ""
+		}
+	}
+	return rev
+}
+
+func thumbRel(id int64, rev string) string {
+	if rev = safeRev(rev); rev != "" {
+		return fmt.Sprintf("thumbs/%d-%s.jpg", id, rev)
+	}
+	return fmt.Sprintf("thumbs/%d.jpg", id)
+}
+
+func thumbFailRel(id int64, rev string) string {
+	if rev = safeRev(rev); rev != "" {
+		return fmt.Sprintf("thumbs/%d-%s.fail", id, rev)
+	}
+	return fmt.Sprintf("thumbs/%d.fail", id)
+}
+
+func shareThumbRel(id int64, rev string) string {
+	if rev = safeRev(rev); rev != "" {
+		return fmt.Sprintf("share-thumbs/%d-%s.jpg", id, rev)
+	}
+	return fmt.Sprintf("share-thumbs/%d.jpg", id)
+}
+
+func (a *App) forgetThumb(id int64, rev string) {
+	_ = a.cache.Remove(thumbRel(id, rev))
+	_ = a.cache.Remove(thumbFailRel(id, rev))
+	_ = a.cache.Remove(thumbRel(id, ""))
+	_ = a.cache.Remove(thumbFailRel(id, ""))
 }
 
 func checkerImage(w, h int) *image.NRGBA {
