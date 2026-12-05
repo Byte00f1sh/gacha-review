@@ -51,7 +51,7 @@ func uploadHTTP(ctx context.Context, client *http.Client, cfg HostConfig, path, 
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("User-Agent", "gacha-bench/"+Version)
+	req.Header.Set("User-Agent", "nextone/"+Version)
 	for _, kv := range cfg.HTTP.Headers {
 		req.Header.Set(kv.Key, kv.Value)
 	}

@@ -328,7 +328,7 @@ func (a *App) exportOne(p db.Project, id int64) ExportItem {
 
 func (a *App) assertProjectDirAllowed(dir string) error {
 	if a.pathInData(dir) {
-		return ue(400, "回看台的数据目录不能当作项目目录。")
+		return ue(400, "下一张的数据目录不能当作项目目录。")
 	}
 	key, err := canon(dir)
 	if err != nil {
@@ -352,7 +352,7 @@ func (a *App) assertProjectDirAllowed(dir string) error {
 
 func (a *App) assertSourceAllowed(dir string) error {
 	if a.pathInData(dir) {
-		return ue(400, "回看台的数据目录不能当作来源。")
+		return ue(400, "下一张的数据目录不能当作来源。")
 	}
 	key, err := canon(dir)
 	if err != nil {

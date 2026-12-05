@@ -691,7 +691,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		if s.token != "" {
 			if r.Method == http.MethodGet && tokenMatch(r.URL.Query().Get("k"), s.token) {
 				http.SetCookie(w, &http.Cookie{
-					Name:     "gacha_access",
+					Name:     "nextone_access",
 					Value:    s.token,
 					Path:     "/",
 					HttpOnly: true,
@@ -718,7 +718,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
 				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = io.WriteString(w, "<!doctype html><meta charset=\"utf-8\"><title>抽卡回看台</title><p>需要访问口令。请使用启动时打印的地址打开。</p>")
+				_, _ = io.WriteString(w, "<!doctype html><meta charset=\"utf-8\"><title>下一张</title><p>需要访问口令。请使用启动时打印的地址打开。</p>")
 				return
 			}
 		}
@@ -753,6 +753,9 @@ func loopbackHost(hostport string) bool {
 }
 
 func requestAuthed(r *http.Request, token string) bool {
+	if c, err := r.Cookie("nextone_access"); err == nil && tokenMatch(c.Value, token) {
+		return true
+	}
 	if c, err := r.Cookie("gacha_access"); err == nil && tokenMatch(c.Value, token) {
 		return true
 	}

@@ -71,7 +71,7 @@ func Open(dataDir string) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := db.Open(filepath.Join(c.Dir(), "gacha.db"))
+	d, err := db.Open(indexPath(c.Dir()))
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +95,17 @@ func Open(dataDir string) (*App, error) {
 		return nil, err
 	}
 	return app, nil
+}
+
+func indexPath(dir string) string {
+	next := filepath.Join(dir, "nextone.db")
+	old := filepath.Join(dir, "gacha.db")
+	if st, err := os.Stat(old); err == nil && !st.IsDir() {
+		if _, err := os.Stat(next); os.IsNotExist(err) {
+			return old
+		}
+	}
+	return next
 }
 
 func (a *App) Start() {

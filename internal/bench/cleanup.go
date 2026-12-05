@@ -39,8 +39,8 @@ func shQuote(p string) string {
 
 func ps1Script(paths []string) string {
 	var b strings.Builder
-	b.WriteString("# 抽卡回看台废片清理\n")
-	b.WriteString("# 只送进回收站，不会永久删除。回看台本身不执行这个脚本。\n")
+	b.WriteString("# 下一张废片清理\n")
+	b.WriteString("# 只送进回收站，不会永久删除。程序本身不执行这个脚本。\n")
 	b.WriteString("Add-Type -AssemblyName Microsoft.VisualBasic\n")
 	b.WriteString("$paths = @(\n")
 	for _, p := range paths {
@@ -60,7 +60,7 @@ func ps1Script(paths []string) string {
 func shScript(paths []string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
-	b.WriteString("# 抽卡回看台废片清理。不使用 rm。回看台本身不执行这个脚本。\n")
+	b.WriteString("# 下一张废片清理。不使用 rm。程序本身不执行这个脚本。\n")
 	b.WriteString("set -eu\n")
 	b.WriteString("trash_one() {\n")
 	b.WriteString("  if command -v gio >/dev/null 2>&1; then gio trash \"$1\"; return; fi\n")

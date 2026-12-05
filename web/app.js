@@ -13,7 +13,7 @@
     },
     rejected: {
       title: "废片",
-      intro: "全局排除。所有项目都不再把它当候选。文件留在原处。可以导出清理脚本，回看台不会执行删除。",
+      intro: "全局排除。所有项目都不再把它当候选。文件留在原处。可以导出清理脚本，程序不会执行删除。",
     },
   };
   const PROJECT_QUEUE = {
@@ -66,7 +66,7 @@
     settings: null,
     scope: "global",
     aspect: "",
-    stageBg: localStorage.getItem("gacha-stage") || "#09090B",
+    stageBg: localStorage.getItem("nextone-stage") || localStorage.getItem("gacha-stage") || "#09090B",
     undoStack: [],
     syncView: false,
     projects: [],
@@ -357,7 +357,7 @@
       const status = hash.slice("#/project/".length);
       if (!PROJECT_QUEUE[status]) { location.hash = "#/project/pending"; return; }
       if (!projectID()) { location.hash = "#/review/unreviewed"; return; }
-      document.title = PROJECT_QUEUE[status].title + " · 抽卡回看台";
+      document.title = PROJECT_QUEUE[status].title + " · 下一张";
       state.scope = "project";
       enterReview(status);
       return;
@@ -365,13 +365,13 @@
     if (hash.startsWith("#/review/")) {
       const status = hash.slice("#/review/".length);
       if (!QUEUE[status]) { location.hash = "#/review/unreviewed"; return; }
-      document.title = QUEUE[status].title + " · 抽卡回看台";
+      document.title = QUEUE[status].title + " · 下一张";
       state.scope = "global";
       enterReview(status);
       return;
     }
-    if (hash === "#/shares") { document.title = "已分享链接 · 抽卡回看台"; enterShares(); return; }
-    if (hash === "#/settings") { document.title = "来源与设置 · 抽卡回看台"; enterSettings(); return; }
+    if (hash === "#/shares") { document.title = "已分享链接 · 下一张"; enterShares(); return; }
+    if (hash === "#/settings") { document.title = "来源与设置 · 下一张"; enterSettings(); return; }
     location.hash = "#/review/unreviewed";
   }
 
@@ -510,7 +510,7 @@
   function reviewEmpty() {
     if (!projectID()) return projectGate();
     if (state.status === "unreviewed" && state.sources.length === 0 && !state.q) {
-      return emptyBlock("这个项目还没有来源", "把生成图所在的文件夹加进来。回看台只记下路径，原图留在原地。", h("a", { class: "btn primary", href: "#/settings" }, "添加来源"));
+      return emptyBlock("这个项目还没有来源", "把生成图所在的文件夹加进来。只记下路径，原图留在原地。", h("a", { class: "btn primary", href: "#/settings" }, "添加来源"));
     }
     if (state.q || state.sourceId) {
       return emptyBlock("没有符合的图片", "换个词，或清掉筛选。", h("button", { type: "button", class: "btn", onclick: () => {
@@ -926,13 +926,13 @@
     opt = opt || {};
     ids = [...new Set(ids)];
     if (!ids.length || state.busy) return;
-    if (status === "rejected" && sessionStorage.getItem("gacha-skip-reject") !== "1") {
+    if (status === "rejected" && sessionStorage.getItem("nextone-skip-reject") !== "1" && sessionStorage.getItem("gacha-skip-reject") !== "1") {
       const ok = await confirmModal({
         title: ids.length > 1 ? "把 " + ids.length + " 张标为废片" : "标为废片",
-        body: "废片是回看台里的分类。图片留在原来的位置。",
+        body: "废片只是分类。图片留在原来的位置。",
         ok: "标为废片",
         check: "这次打开期间不再询问",
-        checkKey: "gacha-skip-reject",
+        checkKey: "nextone-skip-reject",
       });
       if (!ok) return;
     }
@@ -1153,10 +1153,10 @@
   async function downloadCleanup() {
     try {
       const pack = await api("/api/rejected/cleanup");
-      downloadText("gacha-reject.ps1", pack.ps1 || "");
-      downloadText("gacha-reject.sh", pack.sh || "");
-      downloadText("gacha-reject.txt", pack.txt || "");
-      toast("已下载清理脚本和路径清单。回看台不会执行删除。");
+      downloadText("nextone-reject.ps1", pack.ps1 || "");
+      downloadText("nextone-reject.sh", pack.sh || "");
+      downloadText("nextone-reject.txt", pack.txt || "");
+      toast("已下载清理脚本和路径清单。程序不会执行删除。");
     } catch (e) { toast(e.message); }
   }
 
@@ -1192,7 +1192,7 @@
 
   function setStage(color) {
     state.stageBg = color;
-    localStorage.setItem("gacha-stage", color);
+    localStorage.setItem("nextone-stage", color);
     document.documentElement.style.setProperty("--stage", color);
     const lb = $("lightbox");
     if (lb) lb.style.setProperty("--stage", color);
@@ -1280,7 +1280,7 @@
 
   function openCreateProject() {
     const name = h("input", { id: "projName", type: "text", placeholder: "例如 夜景试片", spellcheck: "false" });
-    const dir = h("input", { id: "projDir", type: "text", placeholder: "例如 D:\\gacha\\night", spellcheck: "false" });
+    const dir = h("input", { id: "projDir", type: "text", placeholder: "例如 D:\\nextone\\night", spellcheck: "false" });
     const scrim = h("div", { class: "scrim", id: "projectDialog" },
       h("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
         h("h2", {}, "新建项目"),
@@ -1304,7 +1304,7 @@
     const scrim = h("div", { class: "scrim", id: "projectDialog" },
       h("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
         h("h2", {}, "添加项目"),
-        h("p", {}, "打开一个已经存在的文件夹。如果这台回看台里已经有这个目录，会直接进入原来的项目。"),
+        h("p", {}, "打开一个已经存在的文件夹。如果这里已经有这个目录，会直接进入原来的项目。"),
         field("文件夹", dir),
         field("名称", name),
         h("div", { class: "actions" },
@@ -1542,7 +1542,7 @@
             field("Secret Key", h("input", { id: "s3_secret", type: "password", value: "", placeholder: s3.secret_key_set ? "已保存，留空则不修改" : "", spellcheck: "false" })),
           ),
           h("div", { class: "grid-2" },
-            field("对象前缀", h("input", { id: "s3_prefix", type: "text", value: s3.prefix || "", placeholder: "gacha" })),
+            field("对象前缀", h("input", { id: "s3_prefix", type: "text", value: s3.prefix || "", placeholder: "nextone" })),
             field("公开 URL 前缀", h("input", { id: "s3_public", type: "text", value: s3.public_base || "", placeholder: "https://cdn.example.com", spellcheck: "false" })),
           ),
           field("ACL（可选）", h("input", { id: "s3_acl", type: "text", value: s3.acl || "", placeholder: "public-read" })),
@@ -1652,13 +1652,13 @@
     const name = h("input", { id: "renameProject", type: "text", value: p.name, spellcheck: "false" });
     return h("section", { class: "card" },
       h("h2", {}, "当前项目"),
-      h("p", { class: "intro" }, "导出时，图片会复制到下面这个目录。从回看台移除项目只删索引，不删除该目录里的文件，也不动原图。"),
+      h("p", { class: "intro" }, "导出时，图片会复制到下面这个目录。移除项目只删索引，不删除该目录里的文件，也不动原图。"),
       field("名称", name),
       h("div", { class: "path" }, p.dir || ""),
       p.dir_missing ? h("p", { class: "muted" }, "这个目录现在不在。") : null,
       h("div", { class: "actions" },
         h("button", { type: "button", class: "btn", onclick: () => saveProjectName(name.value) }, "保存名称"),
-        h("button", { type: "button", class: "btn ghost", onclick: () => removeProject(p) }, "从回看台移除"),
+        h("button", { type: "button", class: "btn ghost", onclick: () => removeProject(p) }, "移除项目"),
       ),
     );
   }
@@ -1763,7 +1763,7 @@
     const dir = state.settings && state.settings.data_dir || "";
     return h("section", { class: "card" },
       h("h2", {}, "原图与数据"),
-      h("p", { class: "intro" }, "回看台只保存路径和分类。扫描、落选、废片、分享都不改原文件，也不会把它们复制进项目目录。只有在看图台里导出时才复制，而且不移动。缩略图写在下面这个数据目录里。"),
+      h("p", { class: "intro" }, "只保存路径和分类。扫描、落选、废片、分享都不改原文件，也不会把它们复制进项目目录。只有导出时才复制，而且不移动。缩略图写在下面这个数据目录里。"),
       h("div", { class: "path" }, dir),
       h("div", { class: "actions" },
         h("button", { type: "button", class: "btn ghost", onclick: () => copyText(dir).then(() => toast("已复制数据目录")).catch((e) => toast(e.message)) }, "复制数据目录"),
@@ -1784,7 +1784,7 @@
 
   async function removeProject(p) {
     const ok = await confirmModal({
-      title: "从回看台移除「" + p.name + "」",
+      title: "移除项目「" + p.name + "」",
       body: "只删除这个项目的索引和分类。项目目录里已经导出的文件留在原地，来源里的原图也不会动。",
       ok: "移除项目",
     });
@@ -1866,7 +1866,7 @@
         h("p", {}, "点击图片打开大图。选择模式、Ctrl/⌘ 点击或 Shift 连选可以一次处理多张。"),
         h("p", {}, "大图里：A 执行左侧动作并切到下一张，X 执行右侧动作，S 分享并复制，C 加入对比，1 看实际像素，Esc 关闭。"),
         h("p", {}, "落选和废片只改分类。分享只上传并记下链接，卡片上不会出现已分享，也不会复制进项目目录。"),
-        h("p", {}, "导出在看图台的工具栏里。它把当前列表或选中的图复制到项目目录，不移动原文件。同名且内容不同会另存，不会覆盖。"),
+        h("p", {}, "导出在工具栏里。它把这个项目还没导出过的入选复制到项目目录，不移动原文件。同名且内容不同会另存，不会覆盖。"),
         h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: closeHelp }, "知道了")),
       ),
     );
@@ -1932,7 +1932,7 @@
       renderProjectButton();
       document.documentElement.style.setProperty("--stage", state.stageBg);
     } catch (e) {
-      main.replaceChildren(emptyBlock("连不上回看台", e.message));
+      main.replaceChildren(emptyBlock("连不上", e.message));
       return;
     }
     renderScanState();

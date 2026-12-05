@@ -302,7 +302,7 @@ func TestLANRequiresToken(t *testing.T) {
 	}
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/health", nil)
 	req.Host = "evil.example:9"
-	req.AddCookie(&http.Cookie{Name: "gacha_access", Value: token})
+	req.AddCookie(&http.Cookie{Name: "nextone_access", Value: token})
 	res, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -322,7 +322,7 @@ func TestLANRequiresToken(t *testing.T) {
 	if res.StatusCode != http.StatusSeeOther {
 		t.Fatalf("bootstrap %d", res.StatusCode)
 	}
-	if !strings.Contains(res.Header.Get("Set-Cookie"), "gacha_access=") {
+	if !strings.Contains(res.Header.Get("Set-Cookie"), "nextone_access=") {
 		t.Fatalf("cookie %q", res.Header.Get("Set-Cookie"))
 	}
 }

@@ -1,5 +1,7 @@
 /gacha-bench
 /gacha-bench.exe
+/nextone
+/nextone.exe
 *.exe
 /data/
 *.db
