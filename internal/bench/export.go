@@ -26,13 +26,14 @@ type ExportItem struct {
 }
 
 type ExportResult struct {
-	ProjectID   int64        `json:"project_id"`
-	DestDir     string       `json:"dest_dir"`
-	Copied      int          `json:"copied"`
-	Renamed     int          `json:"renamed"`
-	SkippedSame int          `json:"skipped_same"`
-	Failed      int          `json:"failed"`
-	Items       []ExportItem `json:"items"`
+	ProjectID       int64        `json:"project_id"`
+	DestDir         string       `json:"dest_dir"`
+	Copied          int          `json:"copied"`
+	Renamed         int          `json:"renamed"`
+	SkippedSame     int          `json:"skipped_same"`
+	SkippedExported int          `json:"skipped_exported"`
+	Failed          int          `json:"failed"`
+	Items           []ExportItem `json:"items"`
 }
 
 var errDestExists = errors.New("dest exists")

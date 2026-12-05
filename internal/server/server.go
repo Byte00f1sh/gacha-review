@@ -50,6 +50,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/projects/{id}/activate", s.activateProject)
 	mux.HandleFunc("POST /api/projects/{id}/export", s.exportProject)
 	mux.HandleFunc("POST /api/projects/{id}/attach-source", s.attachSource)
+	mux.HandleFunc("POST /api/projects/{id}/members", s.addMembers)
 	mux.HandleFunc("GET /api/sources", s.listSources)
 	mux.HandleFunc("POST /api/sources", s.addSource)
 	mux.HandleFunc("DELETE /api/sources/{id}", s.deleteSource)
@@ -57,6 +58,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/images", s.listImages)
 	mux.HandleFunc("GET /api/images/{id}", s.getImage)
 	mux.HandleFunc("POST /api/images/status", s.setStatus)
+	mux.HandleFunc("POST /api/images/{id}/note", s.setNote)
+	mux.HandleFunc("POST /api/images/{id}/reveal", s.reveal)
+	mux.HandleFunc("GET /api/rejected/cleanup", s.cleanup)
 	mux.HandleFunc("POST /api/images/clear-missing", s.clearMissing)
 	mux.HandleFunc("POST /api/images/{id}/share", s.share)
 	mux.HandleFunc("GET /api/shares", s.listShares)
@@ -312,6 +316,8 @@ func (s *Server) listImages(w http.ResponseWriter, r *http.Request) {
 	if pid := q.Get("project_id"); pid != "" {
 		lq.ProjectID, _ = strconv.ParseInt(pid, 10, 64)
 	}
+	lq.MemberStatus = q.Get("member_status")
+	lq.Aspect = q.Get("aspect")
 	items, total, err := s.app.ListImages(lq)
 	if err != nil {
 		s.writeAppErr(w, err)
@@ -339,19 +345,83 @@ func (s *Server) getImage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		IDs    []int64 `json:"ids"`
-		Status string  `json:"status"`
+		IDs       []int64 `json:"ids"`
+		Status    string  `json:"status"`
+		ProjectID int64   `json:"project_id"`
 	}
 	if err := readJSON(w, r, &body); err != nil {
 		s.writeAppErr(w, err)
 		return
 	}
-	n, err := s.app.SetStatus(body.IDs, body.Status)
+	n, err := s.app.Classify(body.IDs, body.Status, body.ProjectID)
 	if err != nil {
 		s.writeAppErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"updated": n})
+}
+
+func (s *Server) addMembers(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	n, err := s.app.AddToProject(id, body.IDs)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"added": n})
+}
+
+func (s *Server) setNote(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	if err := s.app.SetNote(id, body.Note); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) reveal(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	if err := s.app.Reveal(id); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) cleanup(w http.ResponseWriter, r *http.Request) {
+	bundle, err := s.app.CleanupScripts()
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
 }
 
 func (s *Server) clearMissing(w http.ResponseWriter, r *http.Request) {

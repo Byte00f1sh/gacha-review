@@ -78,8 +78,8 @@ func TestV1MigrationKeepsIndex(t *testing.T) {
 	if got.ProjectID != p.ID {
 		t.Fatalf("attach left project %d", got.ProjectID)
 	}
-	scoped, total, err := d.ListImages(ListQuery{ProjectID: p.ID, Status: StatusUnreviewed})
-	if err != nil || total != 1 || scoped[0].ID != got.ID {
-		t.Fatalf("scoped total=%d %#v err=%v", total, scoped, err)
+	scoped, total, err := d.ListImages(ListQuery{ProjectID: p.ID, MemberStatus: MemberPending})
+	if err != nil || total != 0 {
+		t.Fatalf("migration dumped images into the project: total=%d %#v err=%v", total, scoped, err)
 	}
 }

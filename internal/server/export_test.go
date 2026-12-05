@@ -28,7 +28,14 @@ func TestExportCopiesWithoutTouchingOriginals(t *testing.T) {
 	postOK(t, ts.URL+"/api/sources", `{"path":`+jsonString(src)+`,"project_id":`+itoa(pid)+`}`)
 	app.ScanNow(context.Background())
 
-	postOK(t, ts.URL+"/api/images/status", `{"ids":[`+imageID(t, ts.URL, pid, "other.png")+`],"status":"archived"}`)
+	keepID := imageID(t, ts.URL, pid, "keep.png")
+	otherID := imageID(t, ts.URL, pid, "other.png")
+	postOK(t, ts.URL+"/api/projects/"+itoa(pid)+"/members", `{"ids":[`+keepID+`,`+otherID+`]}`)
+	inbox := getJSON(t, ts.URL+"/api/images?status=unreviewed")
+	if len(inbox["items"].([]any)) != 2 {
+		t.Fatal("adding to a project removed images from 总待看")
+	}
+	postOK(t, ts.URL+"/api/images/status", `{"ids":[`+keepID+`],"status":"selected","project_id":`+itoa(pid)+`}`)
 	if got := snapshot(t, src); !sameSnap(beforeSrc, got) {
 		t.Fatal("classify changed the source folder")
 	}
@@ -36,10 +43,8 @@ func TestExportCopiesWithoutTouchingOriginals(t *testing.T) {
 		t.Fatal("classify copied a file into the project directory")
 	}
 
-	keepID := imageID(t, ts.URL, pid, "keep.png")
-	otherID := imageID(t, ts.URL, pid, "other.png")
-	res := postJSON(t, ts.URL+"/api/projects/"+itoa(pid)+"/export", `{"ids":[`+keepID+`,`+otherID+`]}`)
-	if int(res["copied"].(float64)) != 1 || int(res["renamed"].(float64)) != 1 || int(res["failed"].(float64)) != 0 {
+	res := postJSON(t, ts.URL+"/api/projects/"+itoa(pid)+"/export", `{}`)
+	if int(res["copied"].(float64)) != 0 || int(res["renamed"].(float64)) != 1 || int(res["failed"].(float64)) != 0 {
 		t.Fatalf("export %#v", res)
 	}
 	if got := snapshot(t, src); !sameSnap(beforeSrc, got) {
@@ -52,13 +57,13 @@ func TestExportCopiesWithoutTouchingOriginals(t *testing.T) {
 	if string(mustRead(t, renamed)) != string(mustRead(t, keep)) {
 		t.Fatal("renamed copy does not match the original")
 	}
-	if string(mustRead(t, filepath.Join(proj, "other.png"))) != string(mustRead(t, other)) {
-		t.Fatal("copied file does not match the original")
+	if _, err := os.Stat(filepath.Join(proj, "other.png")); !os.IsNotExist(err) {
+		t.Fatal("exported a file that was not 入选")
 	}
 
 	mid := snapshot(t, proj)
-	again := postJSON(t, ts.URL+"/api/projects/"+itoa(pid)+"/export", `{"ids":[`+keepID+`,`+otherID+`]}`)
-	if int(again["copied"].(float64)) != 0 || int(again["renamed"].(float64)) != 0 || int(again["skipped_same"].(float64)) != 2 {
+	again := postJSON(t, ts.URL+"/api/projects/"+itoa(pid)+"/export", `{}`)
+	if int(again["copied"].(float64)) != 0 || int(again["renamed"].(float64)) != 0 || int(again["skipped_exported"].(float64)) < 1 {
 		t.Fatalf("second export %#v", again)
 	}
 	if got := snapshot(t, proj); !sameSnap(mid, got) {
@@ -69,6 +74,14 @@ func TestExportCopiesWithoutTouchingOriginals(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proj, "keep (3).png")); !os.IsNotExist(err) {
 		t.Fatal("identical content was saved under yet another name")
+	}
+	postOK(t, ts.URL+"/api/images/status", `{"ids":[`+otherID+`],"status":"selected","project_id":`+itoa(pid)+`}`)
+	third := postJSON(t, ts.URL+"/api/projects/"+itoa(pid)+"/export", `{}`)
+	if int(third["copied"].(float64)) != 1 || int(third["renamed"].(float64)) != 0 {
+		t.Fatalf("incremental export %#v", third)
+	}
+	if string(mustRead(t, filepath.Join(proj, "other.png"))) != string(mustRead(t, other)) {
+		t.Fatal("newly selected file was not copied")
 	}
 
 	del, err := httpDelete(ts.URL + "/api/projects/" + itoa(pid))
@@ -100,15 +113,25 @@ func TestProjectsIsolateQueues(t *testing.T) {
 	postOK(t, ts.URL+"/api/sources", `{"path":`+jsonString(srcA)+`,"project_id":`+itoa(idA)+`}`)
 	postOK(t, ts.URL+"/api/sources", `{"path":`+jsonString(srcB)+`,"project_id":`+itoa(idB)+`}`)
 	app.ScanNow(context.Background())
+	idFileA := imageID(t, ts.URL, idA, "a.png")
+	idFileB := imageID(t, ts.URL, idB, "b.png")
+	postOK(t, ts.URL+"/api/projects/"+itoa(idA)+"/members", `{"ids":[`+idFileA+`,`+idFileB+`]}`)
+	postOK(t, ts.URL+"/api/projects/"+itoa(idB)+"/members", `{"ids":[`+idFileA+`]}`)
+	postOK(t, ts.URL+"/api/images/status", `{"ids":[`+idFileA+`],"status":"selected","project_id":`+itoa(idA)+`}`)
+	postOK(t, ts.URL+"/api/images/status", `{"ids":[`+idFileA+`],"status":"passed","project_id":`+itoa(idB)+`}`)
 
-	listA := getJSON(t, ts.URL+"/api/images?status=unreviewed&project_id="+itoa(idA))
+	listA := getJSON(t, ts.URL+"/api/images?project_id="+itoa(idA)+"&member_status=selected")
 	itemsA := listA["items"].([]any)
 	if len(itemsA) != 1 || itemsA[0].(map[string]any)["filename"] != "a.png" {
 		t.Fatalf("project A %#v", listA)
 	}
-	listB := getJSON(t, ts.URL+"/api/images?status=unreviewed&project_id="+itoa(idB))
+	still := getJSON(t, ts.URL+"/api/images?status=unreviewed")
+	if int(still["total"].(float64)) != 2 {
+		t.Fatalf("总待看 %#v", still)
+	}
+	listB := getJSON(t, ts.URL+"/api/images?project_id="+itoa(idB)+"&member_status=passed")
 	itemsB := listB["items"].([]any)
-	if len(itemsB) != 1 || itemsB[0].(map[string]any)["filename"] != "b.png" {
+	if len(itemsB) != 1 || itemsB[0].(map[string]any)["filename"] != "a.png" {
 		t.Fatalf("project B %#v", listB)
 	}
 	sum := getJSON(t, ts.URL+"/api/summary")
@@ -116,8 +139,8 @@ func TestProjectsIsolateQueues(t *testing.T) {
 	if int64(active["id"].(float64)) != idB {
 		t.Fatalf("active %#v", active)
 	}
-	if int(sum["counts"].(map[string]any)["unreviewed"].(float64)) != 1 {
-		t.Fatalf("summary mixed projects %#v", sum["counts"])
+	if int(sum["project_counts"].(map[string]any)["passed"].(float64)) != 1 {
+		t.Fatalf("summary %#v", sum["project_counts"])
 	}
 
 	opened := postJSON(t, ts.URL+"/api/projects/open", `{"dir":`+jsonString(projA)+`}`)
@@ -156,7 +179,8 @@ func TestProjectDirIsNotASource(t *testing.T) {
 
 func imageID(t *testing.T, base string, projectID int64, name string) string {
 	t.Helper()
-	list := getJSON(t, base+"/api/images?project_id="+itoa(projectID)+"&limit=50")
+	_ = projectID
+	list := getJSON(t, base+"/api/images?status=unreviewed&limit=50")
 	for _, raw := range list["items"].([]any) {
 		it := raw.(map[string]any)
 		if it["filename"] == name {

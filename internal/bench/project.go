@@ -207,6 +207,7 @@ func (a *App) AttachSource(projectID, sourceID int64) error {
 }
 
 func (a *App) ExportProject(id int64, ids []int64, status string) (ExportResult, error) {
+	_ = status
 	p, err := a.DB.GetProject(id)
 	if err != nil {
 		return ExportResult{}, err
@@ -217,53 +218,43 @@ func (a *App) ExportProject(id int64, ids []int64, status string) (ExportResult,
 	if err := a.assertProjectDirAllowed(p.Dir); err != nil {
 		return ExportResult{}, err
 	}
-	if len(ids) == 0 {
-		if !db.ValidStatus(status) {
-			return ExportResult{}, ue(400, "选择要导出的图片，或指定一个队列。")
-		}
-		ids, err = a.DB.ListImageIDs(p.ID, status, exportBatchLimit+1)
-		if err != nil {
-			return ExportResult{}, err
-		}
-		if len(ids) > exportBatchLimit {
-			return ExportResult{}, ue(400, "一次最多导出 8000 张。")
-		}
-	} else {
-		if len(ids) > exportBatchLimit {
-			return ExportResult{}, ue(400, "一次最多导出 8000 张。")
-		}
-		seen := map[int64]struct{}{}
-		clean := make([]int64, 0, len(ids))
-		for _, imageID := range ids {
-			if imageID <= 0 {
-				return ExportResult{}, ue(400, "编号不对")
-			}
-			if _, ok := seen[imageID]; ok {
-				continue
-			}
-			seen[imageID] = struct{}{}
-			im, err := a.DB.GetImage(imageID)
-			if err != nil {
-				return ExportResult{}, ue(400, "有图片不在这个项目里，没有开始复制。")
-			}
-			if im.ProjectID != p.ID {
-				return ExportResult{}, ue(400, "有图片不在这个项目里，没有开始复制。")
-			}
-			clean = append(clean, imageID)
-		}
-		ids = clean
+	ids, err = a.DB.UnexportedSelected(p.ID, ids)
+	if err != nil {
+		return ExportResult{}, err
 	}
-	out := ExportResult{ProjectID: p.ID, DestDir: p.Dir, Items: []ExportItem{}}
+	if len(ids) > exportBatchLimit {
+		return ExportResult{}, ue(400, "一次最多导出 8000 张。")
+	}
+	already, err := a.DB.CountExported(p.ID)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	out := ExportResult{ProjectID: p.ID, DestDir: p.Dir, SkippedExported: already, Items: []ExportItem{}}
 	for _, imageID := range ids {
 		item := a.exportOne(p, imageID)
 		out.Items = append(out.Items, item)
 		switch item.Action {
-		case "copied":
-			out.Copied++
-		case "renamed":
-			out.Renamed++
-		case "skipped_same":
-			out.SkippedSame++
+		case "copied", "renamed", "skipped_same":
+			name := item.Detail
+			if item.Action != "renamed" {
+				name = filepath.Base(item.Dest)
+			}
+			if err := a.DB.MarkExported(p.ID, imageID, name); err != nil {
+				item.Action = "failed"
+				item.Detail = "文件已经复制，但导出记录没写上"
+				out.Failed++
+				out.Items[len(out.Items)-1] = item
+				continue
+			}
+			switch item.Action {
+			case "copied":
+				out.Copied++
+			case "renamed":
+				out.Renamed++
+			default:
+				out.SkippedSame++
+			}
+		case "skipped_exported":
 		default:
 			out.Failed++
 		}
@@ -277,9 +268,20 @@ func (a *App) exportOne(p db.Project, id int64) ExportItem {
 		return ExportItem{ID: id, Action: "failed", Detail: "找不到这张图"}
 	}
 	item := ExportItem{ID: im.ID, Filename: im.Filename}
-	if im.ProjectID != p.ID {
+	member, exportedAt, _, err := a.DB.MemberStatus(p.ID, im.ID)
+	if err != nil || member != db.MemberSelected {
 		item.Action = "failed"
-		item.Detail = "不在这个项目里"
+		item.Detail = "不是这个项目的入选"
+		return item
+	}
+	if exportedAt > 0 {
+		item.Action = "skipped_exported"
+		item.Detail = "已经导出过"
+		return item
+	}
+	if im.Status == db.StatusRejected {
+		item.Action = "failed"
+		item.Detail = "废片不会导出"
 		return item
 	}
 	resolved, err := a.resolvePath(im)

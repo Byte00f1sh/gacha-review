@@ -62,25 +62,32 @@ type Project struct {
 }
 
 type Image struct {
-	ID         int64  `json:"id"`
-	SourceID   int64  `json:"source_id"`
-	ProjectID  int64  `json:"project_id,omitempty"`
-	SourcePath string `json:"source_path,omitempty"`
-	Path       string `json:"path,omitempty"`
-	Filename   string `json:"filename"`
-	Ext        string `json:"ext"`
-	Size       int64  `json:"size"`
-	Mtime      int64  `json:"mtime"`
-	Width      int    `json:"width"`
-	Height     int    `json:"height"`
-	Status     string `json:"status"`
-	Missing    bool   `json:"missing"`
-	AddedAt    int64  `json:"added_at"`
-	UpdatedAt  int64  `json:"updated_at"`
-	Prompt     string `json:"prompt,omitempty"`
-	HasPrompt  bool   `json:"has_prompt"`
-	Rev        string `json:"rev,omitempty"`
-	ThumbFor   int64  `json:"-"`
+	ID           int64    `json:"id"`
+	SourceID     int64    `json:"source_id"`
+	ProjectID    int64    `json:"project_id,omitempty"`
+	SourcePath   string   `json:"source_path,omitempty"`
+	Path         string   `json:"path,omitempty"`
+	Filename     string   `json:"filename"`
+	Ext          string   `json:"ext"`
+	Size         int64    `json:"size"`
+	Mtime        int64    `json:"mtime"`
+	Width        int      `json:"width"`
+	Height       int      `json:"height"`
+	Status       string   `json:"status"`
+	Missing      bool     `json:"missing"`
+	AddedAt      int64    `json:"added_at"`
+	UpdatedAt    int64    `json:"updated_at"`
+	Prompt       string   `json:"prompt,omitempty"`
+	HasPrompt    bool     `json:"has_prompt"`
+	Rev          string   `json:"rev,omitempty"`
+	Note         string   `json:"note,omitempty"`
+	Fingerprint  string   `json:"fingerprint,omitempty"`
+	ExtraCopies  int      `json:"extra_copies,omitempty"`
+	MemberStatus string   `json:"member_status,omitempty"`
+	ExportedAt   int64    `json:"exported_at,omitempty"`
+	ExportName   string   `json:"export_name,omitempty"`
+	Aliases      []string `json:"aliases,omitempty"`
+	ThumbFor     int64    `json:"-"`
 }
 
 // ImageKey identifies an indexed file without loading its metadata.
@@ -123,13 +130,30 @@ type Share struct {
 }
 
 type ListQuery struct {
-	Status    string
-	SourceID  int64
-	ProjectID int64
-	Q         string
-	Sort      string
-	Limit     int
-	Offset    int
+	Status       string
+	SourceID     int64
+	ProjectID    int64
+	MemberStatus string
+	Aspect       string
+	Q            string
+	Sort         string
+	Limit        int
+	Offset       int
+}
+
+const (
+	MemberPending  = "pending"
+	MemberSelected = "selected"
+	MemberPassed   = "passed"
+)
+
+func ValidMemberStatus(s string) bool {
+	switch s {
+	case MemberPending, MemberSelected, MemberPassed:
+		return true
+	default:
+		return false
+	}
 }
 
 func Open(path string) (*DB, error) {
@@ -195,6 +219,14 @@ func (d *DB) migrate() error {
 			return err
 		}
 		if _, err := d.sql.Exec(`PRAGMA user_version = 3`); err != nil {
+			return err
+		}
+	}
+	if ver < 4 {
+		if err := execScript(d.sql, schemaV4); err != nil {
+			return err
+		}
+		if _, err := d.sql.Exec(`PRAGMA user_version = 4`); err != nil {
 			return err
 		}
 	}
@@ -320,6 +352,32 @@ CREATE INDEX IF NOT EXISTS idx_images_project_status ON images(project_id, statu
 const schemaV3 = `
 ALTER TABLE images ADD COLUMN rev TEXT NOT NULL DEFAULT '';
 ALTER TABLE share_links ADD COLUMN rev TEXT NOT NULL DEFAULT '';
+`
+
+const schemaV4 = `
+ALTER TABLE images ADD COLUMN note TEXT NOT NULL DEFAULT '';
+ALTER TABLE images ADD COLUMN fingerprint TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS memberships (
+	image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+	project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	status TEXT NOT NULL DEFAULT 'pending',
+	exported_at INTEGER NOT NULL DEFAULT 0,
+	export_name TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (image_id, project_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_membership_project ON memberships(project_id, status);
+
+CREATE TABLE IF NOT EXISTS image_aliases (
+	id INTEGER PRIMARY KEY,
+	image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+	path TEXT NOT NULL UNIQUE,
+	lost INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_images_fingerprint ON images(fingerprint);
 `
 
 func (d *DB) AddSource(path string, projectID int64) (Source, error) {
@@ -544,7 +602,18 @@ func (d *DB) SetMissing(ids []int64, missing bool) (int, error) {
 func (d *DB) ListImages(q ListQuery) ([]Image, int, error) {
 	where := []string{"1=1"}
 	args := []any{}
-	if q.Status != "" {
+	join := ""
+	memberCols := `'', 0, ''`
+	if q.ProjectID != 0 {
+		join = `JOIN memberships m ON m.image_id = i.id AND m.project_id = ?`
+		args = append(args, q.ProjectID)
+		where = append(where, "i.status <> 'rejected'")
+		if q.MemberStatus != "" {
+			where = append(where, "m.status = ?")
+			args = append(args, q.MemberStatus)
+		}
+		memberCols = `m.status, m.exported_at, m.export_name`
+	} else if q.Status != "" {
 		where = append(where, "i.status = ?")
 		args = append(args, q.Status)
 	}
@@ -552,9 +621,13 @@ func (d *DB) ListImages(q ListQuery) ([]Image, int, error) {
 		where = append(where, "i.source_id = ?")
 		args = append(args, q.SourceID)
 	}
-	if q.ProjectID != 0 {
-		where = append(where, "i.project_id = ?")
-		args = append(args, q.ProjectID)
+	switch q.Aspect {
+	case "landscape":
+		where = append(where, "i.width > i.height AND i.height > 0")
+	case "portrait":
+		where = append(where, "i.height > i.width AND i.width > 0")
+	case "square":
+		where = append(where, "i.width > 0 AND i.width = i.height")
 	}
 	if s := strings.TrimSpace(q.Q); s != "" {
 		like := likeWrap(s)
@@ -563,7 +636,7 @@ func (d *DB) ListImages(q ListQuery) ([]Image, int, error) {
 	}
 	whereSQL := strings.Join(where, " AND ")
 	var total int
-	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM images i WHERE `+whereSQL, args...).Scan(&total); err != nil {
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM images i `+join+` WHERE `+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	limit := q.Limit
@@ -576,9 +649,12 @@ func (d *DB) ListImages(q ListQuery) ([]Image, int, error) {
 	listArgs := append(append([]any{}, args...), limit, q.Offset)
 	rows, err := d.sql.Query(`
 		SELECT i.id, i.source_id, COALESCE(i.project_id, 0), i.filename, i.ext, i.size, i.mtime_ms, i.width, i.height,
-			i.status, i.missing, i.added_at, i.updated_at, i.rev,
+			i.status, i.missing, i.added_at, i.updated_at, i.rev, i.note, i.fingerprint,
+			(SELECT COUNT(*) FROM image_aliases a WHERE a.image_id = i.id),
+			`+memberCols+`,
 			CASE WHEN i.prompt <> '' THEN 1 ELSE 0 END
 		FROM images i
+		`+join+`
 		WHERE `+whereSQL+`
 		ORDER BY `+orderSQL(q.Sort)+`
 		LIMIT ? OFFSET ?`, listArgs...)
@@ -616,7 +692,8 @@ func scanListImage(s scanner) (Image, error) {
 	var im Image
 	var missing, has int
 	err := s.Scan(&im.ID, &im.SourceID, &im.ProjectID, &im.Filename, &im.Ext, &im.Size, &im.Mtime, &im.Width, &im.Height,
-		&im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Rev, &has)
+		&im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Rev, &im.Note, &im.Fingerprint, &im.ExtraCopies,
+		&im.MemberStatus, &im.ExportedAt, &im.ExportName, &has)
 	im.Missing = missing == 1
 	im.HasPrompt = has == 1
 	return im, err
@@ -625,14 +702,14 @@ func scanListImage(s scanner) (Image, error) {
 func (d *DB) GetImage(id int64) (Image, error) {
 	row := d.sql.QueryRow(`
 		SELECT i.id, i.source_id, COALESCE(i.project_id, 0), s.path, i.path, i.filename, i.ext, i.size, i.mtime_ms, i.width, i.height,
-			i.status, i.missing, i.added_at, i.updated_at, i.prompt, i.thumb_mtime_ms, i.rev
+			i.status, i.missing, i.added_at, i.updated_at, i.prompt, i.thumb_mtime_ms, i.rev, i.note, i.fingerprint
 		FROM images i
 		JOIN sources s ON s.id = i.source_id
 		WHERE i.id = ?`, id)
 	var im Image
 	var missing int
 	err := row.Scan(&im.ID, &im.SourceID, &im.ProjectID, &im.SourcePath, &im.Path, &im.Filename, &im.Ext, &im.Size, &im.Mtime,
-		&im.Width, &im.Height, &im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Prompt, &im.ThumbFor, &im.Rev)
+		&im.Width, &im.Height, &im.Status, &missing, &im.AddedAt, &im.UpdatedAt, &im.Prompt, &im.ThumbFor, &im.Rev, &im.Note, &im.Fingerprint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Image{}, ErrNotFound
 	}
@@ -641,6 +718,12 @@ func (d *DB) GetImage(id int64) (Image, error) {
 	}
 	im.Missing = missing == 1
 	im.HasPrompt = im.Prompt != ""
+	aliases, err := d.ListAliases(im.ID)
+	if err != nil {
+		return Image{}, err
+	}
+	im.Aliases = aliases
+	im.ExtraCopies = len(aliases)
 	return im, nil
 }
 
@@ -683,10 +766,14 @@ func (d *DB) SetThumb(id int64, w, h int, fileMtime int64) error {
 
 func (d *DB) Counts(projectID int64) (map[string]int, int, error) {
 	counts := map[string]int{StatusUnreviewed: 0, StatusArchived: 0, StatusRejected: 0}
-	if projectID == 0 {
-		return counts, 0, nil
+	q := `SELECT status, COUNT(*) FROM images`
+	var args []any
+	if projectID != 0 {
+		q += ` WHERE project_id = ?`
+		args = append(args, projectID)
 	}
-	rows, err := d.sql.Query(`SELECT status, COUNT(*) FROM images WHERE project_id = ? GROUP BY status`, projectID)
+	q += ` GROUP BY status`
+	rows, err := d.sql.Query(q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -704,7 +791,13 @@ func (d *DB) Counts(projectID int64) (map[string]int, int, error) {
 		return nil, 0, err
 	}
 	var missing int
-	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM images WHERE missing = 1 AND project_id = ?`, projectID).Scan(&missing); err != nil {
+	missQ := `SELECT COUNT(*) FROM images WHERE missing = 1`
+	var missArgs []any
+	if projectID != 0 {
+		missQ += ` AND project_id = ?`
+		missArgs = append(missArgs, projectID)
+	}
+	if err := d.sql.QueryRow(missQ, missArgs...).Scan(&missing); err != nil {
 		return nil, 0, err
 	}
 	return counts, missing, nil

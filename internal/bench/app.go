@@ -27,6 +27,7 @@ var (
 type Summary struct {
 	Version           string         `json:"version"`
 	Counts            map[string]int `json:"counts"`
+	ProjectCounts     map[string]int `json:"project_counts"`
 	Missing           int            `json:"missing"`
 	Shares            int            `json:"shares"`
 	Sources           int            `json:"sources"`
@@ -185,7 +186,11 @@ func (a *App) Summary() (Summary, error) {
 		cp := active
 		activePtr = &cp
 	}
-	counts, missing, err := a.DB.Counts(active.ID)
+	counts, missing, err := a.DB.Counts(0)
+	if err != nil {
+		return Summary{}, err
+	}
+	projectCounts, err := a.DB.MemberCounts(active.ID)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -217,6 +222,7 @@ func (a *App) Summary() (Summary, error) {
 	return Summary{
 		Version:           Version,
 		Counts:            counts,
+		ProjectCounts:     projectCounts,
 		Missing:           missing,
 		Shares:            shares,
 		Sources:           sourceCount,
@@ -308,42 +314,94 @@ func (a *App) RemoveSource(id int64) error {
 }
 
 func (a *App) ClearMissing(projectID int64) (int, error) {
-	if projectID == 0 {
-		active, err := a.ActiveProject()
-		if err != nil {
-			return 0, err
-		}
-		projectID = active.ID
-	}
-	keys, err := a.DB.ImageKeys(0, projectID)
-	if err != nil {
-		return 0, err
-	}
-	var ids []int64
-	for _, k := range keys {
-		if !k.Missing {
-			continue
-		}
-		ids = append(ids, k.ID)
-		a.forgetThumb(k.ID, k.Rev)
-	}
-	if err := a.DB.DeleteIDs(ids); err != nil {
-		return 0, err
-	}
-	if len(ids) > 0 {
-		a.noteChange()
-	}
-	return len(ids), nil
+	// 失联只标记，不删索引、分类、项目关系或分享。
+	_ = projectID
+	return 0, nil
 }
 
 func (a *App) ListImages(q db.ListQuery) ([]db.Image, int, error) {
 	if q.Status != "" && !db.ValidStatus(q.Status) {
 		return nil, 0, ue(400, "不认识的分类")
 	}
+	if q.MemberStatus != "" && !db.ValidMemberStatus(q.MemberStatus) {
+		return nil, 0, ue(400, "不认识的分类")
+	}
 	if len([]rune(q.Q)) > 200 {
 		q.Q = string([]rune(q.Q)[:200])
 	}
 	return a.DB.ListImages(q)
+}
+
+func (a *App) Classify(ids []int64, status string, projectID int64) (int, error) {
+	if projectID > 0 {
+		if !db.ValidMemberStatus(status) {
+			return 0, ue(400, "不认识的分类")
+		}
+		if len(ids) == 0 {
+			return 0, ue(400, "没有选中图片")
+		}
+		if len(ids) > 500 {
+			return 0, ue(400, "一次最多处理 500 张")
+		}
+		for _, id := range ids {
+			im, err := a.DB.GetImage(id)
+			if err != nil {
+				return 0, err
+			}
+			if im.Status == db.StatusRejected {
+				return 0, ue(400, "废片已经全局排除，不能再标成这个项目的入选或落选。")
+			}
+		}
+		n, err := a.DB.SetMemberStatus(projectID, ids, status)
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return 0, db.ErrNotFound
+		}
+		return n, nil
+	}
+	return a.SetStatus(ids, status)
+}
+
+func (a *App) AddToProject(projectID int64, ids []int64) (int, error) {
+	if _, err := a.DB.GetProject(projectID); err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, ue(400, "没有选中图片")
+	}
+	if len(ids) > 500 {
+		return 0, ue(400, "一次最多加入 500 张")
+	}
+	var keep []int64
+	seen := map[int64]struct{}{}
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		im, err := a.DB.GetImage(id)
+		if err != nil {
+			return 0, err
+		}
+		if im.Status == db.StatusRejected {
+			continue
+		}
+		keep = append(keep, id)
+	}
+	if len(keep) == 0 {
+		return 0, ue(400, "没有可以加入的图。废片不会进入项目。")
+	}
+	return a.DB.AddMembers(projectID, keep)
+}
+
+func (a *App) SetNote(id int64, note string) error {
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 4000 {
+		return ue(400, "备注太长")
+	}
+	return a.DB.SetNote(id, note)
 }
 
 func (a *App) SetStatus(ids []int64, status string) (int, error) {

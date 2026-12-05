@@ -208,6 +208,11 @@ textarea { min-height: 88px; resize: vertical; }
 }
 .cell:hover .check, .cell.on .check, .selecting .check { opacity: 1; }
 .cell.on .check { background: var(--paper); color: var(--ink); border-color: var(--paper); }
+.session {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  color: var(--faint); font-size: 12px; letter-spacing: 0.08em;
+}
+.flag.copies { left: auto; right: 8px; }
 .flag {
   position: absolute; left: 8px; bottom: 8px;
   background: rgba(9, 9, 9, 0.86); color: var(--paper);
@@ -291,14 +296,7 @@ textarea { min-height: 88px; resize: vertical; }
   display: flex; align-items: center; justify-content: center;
   overflow: auto;
   padding: 36px 72px;
-  background-color: #050505;
-  background-image:
-    linear-gradient(45deg, #121212 25%, transparent 25%),
-    linear-gradient(-45deg, #121212 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #121212 75%),
-    linear-gradient(-45deg, transparent 75%, #121212 75%);
-  background-size: 20px 20px;
-  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  background: var(--stage, #09090B);
 }
 .stage img { max-width: 100%; max-height: calc(100vh - 88px); object-fit: contain; }
 .stage.actual { align-items: flex-start; justify-content: flex-start; background: #000; }
@@ -349,15 +347,13 @@ textarea { min-height: 88px; resize: vertical; }
 .pane-img {
   flex: 1; min-height: 120px; overflow: auto;
   display: flex; align-items: center; justify-content: center;
-  background-color: #050505;
-  background-image:
-    linear-gradient(45deg, #121212 25%, transparent 25%),
-    linear-gradient(-45deg, #121212 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #121212 75%),
-    linear-gradient(-45deg, transparent 75%, #121212 75%);
-  background-size: 20px 20px;
-  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  background: var(--stage, #09090B);
 }
+.swatches { display: flex; gap: 8px; align-items: center; }
+.swatch {
+  width: 18px; height: 18px; padding: 0; border: 1px solid rgba(255,255,255,0.35);
+}
+.swatch.on { outline: 1px solid #fff; outline-offset: 2px; }
 .pane-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .pane-img.actual { align-items: flex-start; justify-content: flex-start; background: #000; }
 .pane-img.actual img { max-width: none; max-height: none; }

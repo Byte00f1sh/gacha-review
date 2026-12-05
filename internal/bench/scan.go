@@ -160,6 +160,24 @@ func (a *App) consider(src db.Source, path string, c *scanCounters) {
 		a.setProgress(c)
 	}
 	mtime := fi.ModTime().UnixMilli()
+	fp, err := fileFingerprint(resolved)
+	if err != nil {
+		log.Printf("fingerprint %s: %v", abs, err)
+		fp = ""
+	}
+	if _, lost, ok, err := a.DB.FindAlias(abs); err != nil {
+		log.Printf("alias lookup %s: %v", abs, err)
+		return
+	} else if ok {
+		if lost {
+			if err := a.DB.MarkAliasPath(abs, false); err != nil {
+				log.Printf("alias present %s: %v", abs, err)
+				return
+			}
+			c.updated++
+		}
+		return
+	}
 	head, ok, err := a.DB.FindByPath(abs)
 	if err != nil {
 		log.Printf("index lookup %s: %v", abs, err)
@@ -168,7 +186,42 @@ func (a *App) consider(src db.Source, path string, c *scanCounters) {
 	if ok && head.SourceID != src.ID {
 		return
 	}
-	if ok && head.Size == fi.Size() && head.Mtime == mtime {
+	w, h := DecodeSize(resolved)
+	prompt := ExtractPrompt(resolved)
+	ext := strings.ToLower(filepath.Ext(name))
+	if !ok {
+		if handled, err := a.reclaimOrFold(src, abs, name, ext, fi.Size(), mtime, w, h, prompt, fp, c); err != nil {
+			log.Printf("reclaim %s: %v", abs, err)
+			return
+		} else if handled {
+			return
+		}
+		id, err := a.DB.InsertImage(db.NewImage{
+			SourceID: src.ID,
+			Path:     abs,
+			Filename: name,
+			Ext:      ext,
+			Size:     fi.Size(),
+			Mtime:    mtime,
+			Width:    w,
+			Height:   h,
+			Prompt:   prompt,
+		})
+		if err != nil {
+			log.Printf("index insert %s: %v", abs, err)
+			return
+		}
+		if fp != "" {
+			_ = a.DB.SetFingerprint(id, fp)
+		}
+		c.added++
+		a.enqueueThumb(id)
+		return
+	}
+	if head.Size == fi.Size() && head.Mtime == mtime {
+		if fp != "" {
+			_ = a.DB.SetFingerprint(head.ID, fp)
+		}
 		if head.Missing {
 			if err := a.DB.MarkPresent(head.ID); err != nil {
 				log.Printf("mark present %s: %v", abs, err)
@@ -178,36 +231,50 @@ func (a *App) consider(src db.Source, path string, c *scanCounters) {
 		}
 		return
 	}
-	w, h := DecodeSize(resolved)
-	prompt := ExtractPrompt(resolved)
-	ext := strings.ToLower(filepath.Ext(name))
-	if !ok {
-		id, err := a.DB.InsertImage(db.NewImage{
-			SourceID:  src.ID,
-			ProjectID: src.ProjectID,
-			Path:      abs,
-			Filename:  name,
-			Ext:       ext,
-			Size:      fi.Size(),
-			Mtime:     mtime,
-			Width:     w,
-			Height:    h,
-			Prompt:    prompt,
-		})
-		if err != nil {
-			log.Printf("index insert %s: %v", abs, err)
-			return
-		}
-		c.added++
-		a.enqueueThumb(id)
-		return
-	}
 	if err := a.DB.UpdateImageFile(head.ID, fi.Size(), mtime, w, h, prompt); err != nil {
 		log.Printf("index update %s: %v", abs, err)
 		return
 	}
+	if fp != "" {
+		_ = a.DB.SetFingerprint(head.ID, fp)
+	}
 	c.updated++
 	a.enqueueThumb(head.ID)
+}
+
+func (a *App) reclaimOrFold(src db.Source, abs, name, ext string, size, mtime int64, w, h int, prompt, fp string, c *scanCounters) (bool, error) {
+	if fp == "" {
+		return false, nil
+	}
+	live, ok, err := a.DB.FindLiveByFingerprint(fp)
+	if err != nil {
+		return false, err
+	}
+	if ok && live.Path != abs {
+		if err := a.DB.AddAlias(live.ID, abs); err != nil {
+			return false, err
+		}
+		c.updated++
+		return true, nil
+	}
+	lost, ok, err := a.DB.FindLostByFingerprint(fp)
+	if err != nil || !ok || lost.Path == abs {
+		return false, err
+	}
+	prev, err := a.DB.GetImage(lost.ID)
+	if err != nil {
+		return false, err
+	}
+	rev := randomRev()
+	if err := a.DB.ReclaimImage(lost.ID, src.ID, db.NewImage{
+		Path: abs, Filename: name, Ext: ext, Size: size, Mtime: mtime, Width: w, Height: h, Prompt: prompt,
+	}, fp, rev); err != nil {
+		return false, err
+	}
+	a.forgetThumb(lost.ID, prev.Rev)
+	c.updated++
+	a.enqueueThumb(lost.ID)
+	return true, nil
 }
 
 func isProjectDir(path string, keys []string) bool {
@@ -254,5 +321,29 @@ func (a *App) reconcile(ctx context.Context) (int, int) {
 	if err != nil {
 		log.Printf("mark present: %v", err)
 	}
+	a.reconcileAliases(ctx)
 	return missN, backN
+}
+
+func (a *App) reconcileAliases(ctx context.Context) {
+	rows, err := a.DB.ListAliasPaths()
+	if err != nil {
+		log.Printf("alias reconcile: %v", err)
+		return
+	}
+	var miss, back []int64
+	for _, r := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		_, err := os.Stat(r.Path)
+		switch {
+		case err == nil && r.Missing:
+			back = append(back, r.ID)
+		case err != nil && errors.Is(err, os.ErrNotExist) && !r.Missing:
+			miss = append(miss, r.ID)
+		}
+	}
+	_ = a.DB.SetAliasLost(miss, true)
+	_ = a.DB.SetAliasLost(back, false)
 }

@@ -177,12 +177,12 @@ func TestReviewFlowDoesNotTouchSourceFiles(t *testing.T) {
 	if !strings.HasPrefix(beforeSrc["keep.png"], hex.EncodeToString(digest[:])) {
 		t.Fatal("keep.png content changed")
 	}
-	cleared := postJSON(t, ts.URL+"/api/images/clear-missing", "")
-	if int(cleared["cleared"].(float64)) < 1 {
-		t.Fatalf("cleared %#v", cleared)
+	kept := getJSON(t, ts.URL+"/api/images?status=rejected")
+	if len(kept["items"].([]any)) != 1 {
+		t.Fatalf("失联 row was deleted: %#v", kept)
 	}
 	if _, err := os.Stat(aPath); err != nil {
-		t.Fatal("clearing the index removed the remaining file")
+		t.Fatal("scan removed the remaining file")
 	}
 	srcRes, err := http.Get(ts.URL + "/api/sources")
 	if err != nil {

@@ -41,7 +41,7 @@ func TestOverlapDeleteKeepsClassification(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.ScanNow(context.Background())
-	list := getJSON(t, ts.URL+"/api/images?project_id="+itoa(pid)+"&status=unreviewed")
+	list := getJSON(t, ts.URL+"/api/images?status=unreviewed")
 	items := list["items"].([]any)
 	if len(items) != 1 {
 		t.Fatalf("indexed %#v", list)
@@ -156,7 +156,7 @@ func TestReusedImageIDDoesNotServeOldMedia(t *testing.T) {
 	pid := createProject(t, ts.URL, "缓存", proj)
 	postOK(t, ts.URL+"/api/sources", `{"path":`+jsonString(src)+`,"project_id":`+itoa(pid)+`}`)
 	app.ScanNow(context.Background())
-	list := getJSON(t, ts.URL+"/api/images?project_id="+itoa(pid))
+	list := getJSON(t, ts.URL+"/api/images?status=unreviewed")
 	items := list["items"].([]any)
 	var oldID int64
 	var oldRev string
