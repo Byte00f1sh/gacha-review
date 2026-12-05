@@ -9,8 +9,9 @@ import (
 	"strings"
 )
 
-// Cache is the only code allowed to create, write, rename, or delete files,
-// and only inside the app data directory.
+// Cache writes only inside the app data directory.
+// The one other writer is export.go: it creates an empty project folder and
+// copies files there when the user exports. It does not move or rewrite originals.
 type Cache struct {
 	root         string
 	rootResolved string

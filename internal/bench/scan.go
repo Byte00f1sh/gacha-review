@@ -48,12 +48,18 @@ func (a *App) runScan(ctx context.Context) {
 		a.finishScan(c, 0, 0)
 		return
 	}
+	keys, err := a.projectKeys()
+	if err != nil {
+		c.errMsg = "读取项目失败"
+		a.finishScan(c, 0, 0)
+		return
+	}
 	for _, src := range sources {
 		if ctx.Err() != nil {
 			a.finishScan(c, 0, 0)
 			return
 		}
-		a.scanSource(ctx, src, c)
+		a.scanSource(ctx, src, c, keys)
 	}
 	miss, back := 0, 0
 	if ctx.Err() == nil {
@@ -86,10 +92,13 @@ func (a *App) setProgress(c *scanCounters) {
 	a.mu.Unlock()
 }
 
-func (a *App) scanSource(ctx context.Context, src db.Source, c *scanCounters) {
+func (a *App) scanSource(ctx context.Context, src db.Source, c *scanCounters, projectKeys []string) {
 	info, err := os.Stat(src.Path)
 	if err != nil || !info.IsDir() {
 		c.errMsg = "无法读取来源：" + src.Path
+		return
+	}
+	if srcKey, err := canon(src.Path); err == nil && keyHit(projectKeys, srcKey) {
 		return
 	}
 	err = filepath.WalkDir(src.Path, func(path string, d fs.DirEntry, walkErr error) error {
@@ -103,7 +112,7 @@ func (a *App) scanSource(ctx context.Context, src db.Source, c *scanCounters) {
 			return nil
 		}
 		if d.IsDir() {
-			if path != src.Path && (strings.HasPrefix(d.Name(), ".") || skipDirName(d.Name()) || a.inData(path)) {
+			if path != src.Path && (strings.HasPrefix(d.Name(), ".") || skipDirName(d.Name()) || a.inData(path) || isProjectDir(path, projectKeys)) {
 				return fs.SkipDir
 			}
 			return nil
@@ -156,6 +165,9 @@ func (a *App) consider(src db.Source, path string, c *scanCounters) {
 		log.Printf("index lookup %s: %v", abs, err)
 		return
 	}
+	if ok && head.SourceID != src.ID {
+		return
+	}
 	if ok && head.Size == fi.Size() && head.Mtime == mtime {
 		if head.Missing {
 			if err := a.DB.MarkPresent(head.ID); err != nil {
@@ -171,15 +183,16 @@ func (a *App) consider(src db.Source, path string, c *scanCounters) {
 	ext := strings.ToLower(filepath.Ext(name))
 	if !ok {
 		id, err := a.DB.InsertImage(db.NewImage{
-			SourceID: src.ID,
-			Path:     abs,
-			Filename: name,
-			Ext:      ext,
-			Size:     fi.Size(),
-			Mtime:    mtime,
-			Width:    w,
-			Height:   h,
-			Prompt:   prompt,
+			SourceID:  src.ID,
+			ProjectID: src.ProjectID,
+			Path:      abs,
+			Filename:  name,
+			Ext:       ext,
+			Size:      fi.Size(),
+			Mtime:     mtime,
+			Width:     w,
+			Height:    h,
+			Prompt:    prompt,
 		})
 		if err != nil {
 			log.Printf("index insert %s: %v", abs, err)
@@ -195,6 +208,23 @@ func (a *App) consider(src db.Source, path string, c *scanCounters) {
 	}
 	c.updated++
 	a.enqueueThumb(head.ID)
+}
+
+func isProjectDir(path string, keys []string) bool {
+	key, err := canon(path)
+	if err != nil {
+		return false
+	}
+	return keyHit(keys, key)
+}
+
+func keyHit(keys []string, key string) bool {
+	for _, k := range keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) reconcile(ctx context.Context) (int, int) {

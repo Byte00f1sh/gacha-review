@@ -5,15 +5,15 @@
   const QUEUE = {
     unreviewed: {
       title: "待看",
-      intro: "还没归类的图。满意的可以分享，分享之后它仍留在待看。其余的标成落选或废片。",
+      intro: "这个项目里还没归类的图。可以分享，也可以导出到项目目录。分类和分享都不改原文件。",
     },
     archived: {
       title: "落选",
-      intro: "没选中，但留着。这里只是分类，文件还在原来的位置。",
+      intro: "没选中，但留在这个项目里。这里只是分类，原文件还在原来的位置。",
     },
     rejected: {
       title: "废片",
-      intro: "明显失败的图集中在这里，方便从待看里拿开。文件留在原处。",
+      intro: "明显失败的图集中在这里。原文件留在原处，不会被删掉。",
     },
   };
   const PRESETS = [
@@ -53,6 +53,11 @@
     browseOpen: false,
     helpOpen: false,
     settings: null,
+    projects: [],
+    activeProject: null,
+    unassigned: [],
+    browseTarget: "",
+    dialogClose: null,
   };
 
   const main = document.getElementById("main");
@@ -219,7 +224,7 @@
       h("div", { class: "nav-label" }, "链接"),
       link("#/shares", "已分享链接", state.summary.shares || 0),
       h("div", { class: "nav-label" }, "库"),
-      link("#/settings", "来源与设置", state.summary.sources > 0 ? state.summary.sources : null),
+      link("#/settings", "来源与设置", state.activeProject && state.summary.sources > 0 ? state.summary.sources : null),
     );
   }
 
@@ -231,12 +236,36 @@
     else el.textContent = "";
   }
 
+  function projectID() {
+    return state.activeProject && state.activeProject.id ? state.activeProject.id : 0;
+  }
+
+  function renderProjectButton() {
+    const el = $("projectName");
+    if (!el) return;
+    const p = state.activeProject;
+    el.textContent = p ? p.name : "未选择";
+    const btn = $("projectBtn");
+    if (btn) btn.title = p ? (p.dir || "") : "新建或添加项目";
+  }
+
   function applySummary(s) {
+    const prevID = projectID();
     const prevScan = state.summary.scanning;
     const genChanged = s.index_gen !== state.seenGen;
     state.summary = s;
+    state.activeProject = s.active_project || null;
+    const nextID = projectID();
+    renderProjectButton();
     renderNav();
     renderScanState();
+    if (prevID !== nextID && state.view === "review") {
+      state.seenGen = s.index_gen;
+      state.selection.clear();
+      closeLightbox();
+      enterReview(state.status);
+      return;
+    }
     if (state.view === "settings" && prevScan && !s.scanning) refreshSourceList();
     if (!genChanged || state.view !== "review") return;
     if (state.items.length === 0 && !state.lightbox && state.selection.size === 0) {
@@ -246,7 +275,20 @@
   }
 
   async function refreshSummary() {
-    try { applySummary(await api("/api/summary")); } catch { /* ignore */ }
+    try {
+      const [s, projects] = await Promise.all([api("/api/summary"), api("/api/projects")]);
+      state.projects = projects || [];
+      applySummary(s);
+    } catch { /* ignore */ }
+  }
+
+  async function refreshSources() {
+    const id = projectID();
+    if (!id) {
+      state.sources = [];
+      return;
+    }
+    try { state.sources = await api("/api/sources?project_id=" + id); } catch { /* ignore */ }
   }
 
   function showBanner() {
@@ -290,6 +332,10 @@
     state.anchor = null;
     state.selVersion++;
     renderNav();
+    if (!projectID()) {
+      main.replaceChildren(h("div", { class: "review" }, projectGate()));
+      return;
+    }
     renderReviewShell();
     reloadImages();
   }
@@ -303,6 +349,7 @@
         h("div", {},
           h("div", { class: "title-row" }, h("h1", {}, meta.title), h("span", { class: "count", id: "queueCount" }, "…")),
           h("p", { class: "intro" }, meta.intro),
+          state.activeProject ? h("p", { class: "dest" }, "导出目录 ", h("span", { class: "path" }, state.activeProject.dir)) : null,
         ),
         h("div", { class: "tools" },
           h("input", { id: "q", type: "search", placeholder: "文件名或提示词", value: state.q, spellcheck: "false", oninput: (e) => {
@@ -318,6 +365,7 @@
             h("option", { value: "name_asc" }, "文件名"),
           ),
           h("button", { type: "button", class: "btn" + (state.selectMode ? " on" : ""), id: "selectModeBtn", onclick: toggleSelectMode }, state.selectMode ? "完成选择" : "选择"),
+          h("button", { type: "button", class: "btn primary", onclick: () => exportCurrent(state.selection.size ? [...state.selection] : state.items.map((im) => im.id)) }, "导出"),
         ),
       ),
       h("div", { id: "banner", class: "banner", hidden: true }),
@@ -343,6 +391,7 @@
   async function reloadImages() {
     const seq = ++state.loadSeq;
     const params = new URLSearchParams({ status: state.status, sort: state.sort, limit: "500", q: state.q || "" });
+    if (projectID()) params.set("project_id", String(projectID()));
     if (state.sourceId) params.set("source_id", String(state.sourceId));
     try {
       let offset = 0;
@@ -375,9 +424,22 @@
     return h("div", { class: "empty" }, h("h2", {}, title), h("p", { class: "intro" }, body), action || null);
   }
 
+  function projectGate() {
+    return h("div", { class: "gate" },
+      h("div", { class: "kicker" }, "项目"),
+      h("h2", {}, "先分开项目，再回看"),
+      h("p", { class: "intro" }, "每个项目有自己的待看、落选和废片。新建时指定一个目录，或添加一个已经存在的文件夹。浏览和分类只记路径。只有在这里导出时，才会把图复制进项目目录。"),
+      h("div", { class: "actions" },
+        h("button", { type: "button", class: "btn primary", onclick: openCreateProject }, "新建项目"),
+        h("button", { type: "button", class: "btn", onclick: openAddProject }, "添加项目"),
+      ),
+    );
+  }
+
   function reviewEmpty() {
+    if (!projectID()) return projectGate();
     if (state.status === "unreviewed" && state.sources.length === 0 && !state.q) {
-      return emptyBlock("还没有来源", "把生成图所在的文件夹加进来。回看台只记下路径，原图留在原地。", h("a", { class: "btn primary", href: "#/settings" }, "添加来源"));
+      return emptyBlock("这个项目还没有来源", "把生成图所在的文件夹加进来。回看台只记下路径，原图留在原地。", h("a", { class: "btn primary", href: "#/settings" }, "添加来源"));
     }
     if (state.q || state.sourceId) {
       return emptyBlock("没有符合的图片", "换个词，或清掉筛选。", h("button", { type: "button", class: "btn", onclick: () => {
@@ -522,6 +584,7 @@
         h("button", { type: "button", class: "btn", onclick: () => applyStatus([...state.selection], p.status) }, p.label),
         h("button", { type: "button", class: "btn", onclick: () => applyStatus([...state.selection], s.status) }, s.label),
         h("button", { type: "button", class: "btn", onclick: addSelectionToCompare }, "对比"),
+        h("button", { type: "button", class: "btn primary", onclick: () => exportCurrent([...state.selection]) }, "导出"),
         h("button", { type: "button", class: "btn ghost", onclick: clearSelection }, "取消选择"),
       ));
     }
@@ -803,6 +866,180 @@
     }
   }
 
+  function showDialog(node) {
+    if (state.dialogClose) state.dialogClose();
+    state.dialogClose = () => {
+      node.remove();
+      state.dialogClose = null;
+    };
+    $("modalRoot").append(node);
+  }
+
+  function closeDialog() {
+    const fn = state.dialogClose;
+    state.dialogClose = null;
+    if (fn) fn();
+  }
+
+  async function afterProjectChange() {
+    state.sourceId = 0;
+    state.selection.clear();
+    state.seenGen = -1;
+    await refreshSummary();
+    await refreshSources();
+    if (state.view === "review") enterReview(state.status || "unreviewed");
+    else if (state.view === "settings") enterSettings();
+    else if (!location.hash || location.hash.startsWith("#/review/")) location.hash = "#/review/unreviewed";
+  }
+
+  function openProjectMenu() {
+    const rows = state.projects.length
+      ? state.projects.map((p) => {
+          const on = projectID() === p.id;
+          return h("button", { type: "button", class: "project-row" + (on ? " on" : ""), onclick: () => activateProject(p.id) },
+            h("span", { class: "name" }, p.name),
+            h("span", { class: "muted" }, "待看 " + (p.unreviewed || 0)),
+          );
+        })
+      : [h("p", { class: "muted" }, "还没有项目。")];
+    const scrim = h("div", { class: "scrim", id: "projectDialog" },
+      h("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
+        h("h2", {}, "项目"),
+        h("p", {}, "回看按项目分开。点一个项目进入它的待看。"),
+        h("div", { class: "project-list" }, rows),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "btn primary", onclick: openCreateProject }, "新建项目"),
+          h("button", { type: "button", class: "btn", onclick: openAddProject }, "添加项目"),
+          h("button", { type: "button", class: "btn ghost", onclick: closeDialog }, "关闭"),
+        ),
+      ),
+    );
+    showDialog(scrim);
+  }
+
+  async function activateProject(id) {
+    try {
+      await api("/api/projects/" + id + "/activate", { method: "POST" });
+      closeDialog();
+      await afterProjectChange();
+    } catch (e) { toast(e.message); }
+  }
+
+  function openCreateProject() {
+    const name = h("input", { id: "projName", type: "text", placeholder: "例如 夜景试片", spellcheck: "false" });
+    const dir = h("input", { id: "projDir", type: "text", placeholder: "例如 D:\\gacha\\night", spellcheck: "false" });
+    const scrim = h("div", { class: "scrim", id: "projectDialog" },
+      h("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
+        h("h2", {}, "新建项目"),
+        h("p", {}, "项目目录是导出的目的地。现在不会复制图片。目录不存在时，只创建这一层文件夹。"),
+        field("名称", name),
+        field("项目目录", dir),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "btn ghost", onclick: () => loadBrowse($("projDir").value, "projDir") }, "浏览…"),
+          h("button", { type: "button", class: "btn ghost", onclick: closeDialog }, "取消"),
+          h("button", { type: "button", class: "btn primary", onclick: submitCreate }, "创建"),
+        ),
+      ),
+    );
+    showDialog(scrim);
+    name.focus();
+  }
+
+  function openAddProject() {
+    const dir = h("input", { id: "openDir", type: "text", placeholder: "已有的项目文件夹", spellcheck: "false" });
+    const name = h("input", { id: "openName", type: "text", placeholder: "留空则用文件夹名", spellcheck: "false" });
+    const scrim = h("div", { class: "scrim", id: "projectDialog" },
+      h("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
+        h("h2", {}, "添加项目"),
+        h("p", {}, "打开一个已经存在的文件夹。如果这台回看台里已经有这个目录，会直接进入原来的项目。"),
+        field("文件夹", dir),
+        field("名称", name),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "btn ghost", onclick: () => loadBrowse($("openDir").value, "openDir") }, "浏览…"),
+          h("button", { type: "button", class: "btn ghost", onclick: closeDialog }, "取消"),
+          h("button", { type: "button", class: "btn primary", onclick: submitOpen }, "添加"),
+        ),
+      ),
+    );
+    showDialog(scrim);
+    dir.focus();
+  }
+
+  async function submitCreate() {
+    const name = $("projName") ? $("projName").value.trim() : "";
+    const dir = stripQuotes($("projDir") ? $("projDir").value : "");
+    if (!name || !dir) { toast("填写名称和项目目录"); return; }
+    try {
+      await api("/api/projects", { method: "POST", body: JSON.stringify({ name, dir }) });
+      closeDialog();
+      toast("已创建项目");
+      await afterProjectChange();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function submitOpen() {
+    const dir = stripQuotes($("openDir") ? $("openDir").value : "");
+    const name = $("openName") ? $("openName").value.trim() : "";
+    if (!dir) { toast("选择一个已有文件夹"); return; }
+    try {
+      const p = await api("/api/projects/open", { method: "POST", body: JSON.stringify({ dir, name }) });
+      closeDialog();
+      toast("已打开「" + (p.name || "项目") + "」");
+      await afterProjectChange();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function exportCurrent(ids) {
+    const p = state.activeProject;
+    if (!p) { toast("先新建或添加一个项目"); openProjectMenu(); return; }
+    let body;
+    let label;
+    if (ids && ids.length) {
+      const picked = state.selection.size > 0 && ids.length === state.selection.size;
+      label = (picked ? "把选中的 " : "把当前列表里的 ") + ids.length + " 张复制到项目目录";
+      body = { ids };
+    } else {
+      toast("这个列表里没有可以导出的图");
+      return;
+    }
+    const ok = await confirmModal({
+      title: "导出到项目目录",
+      body: label + "？只复制，不移动。同名且内容不同会另存为「文件名 (2)」，不会覆盖已有文件。原文件留在原地。目录：" + p.dir,
+      ok: "开始复制",
+    });
+    if (!ok) return;
+    try {
+      const res = await api("/api/projects/" + p.id + "/export", { method: "POST", body: JSON.stringify(body) });
+      showExportResult(res);
+    } catch (e) { toast(e.message); }
+  }
+
+  function showExportResult(res) {
+    const renamed = (res.items || []).filter((it) => it.action === "renamed");
+    const failed = (res.items || []).filter((it) => it.action === "failed");
+    const lines = [
+      h("p", {}, "复制 " + (res.copied || 0) + " 张，另存 " + (res.renamed || 0) + " 张，内容相同未覆盖 " + (res.skipped_same || 0) + " 张" + (res.failed ? "，失败 " + res.failed + " 张" : "") + "。"),
+      h("div", { class: "path" }, res.dest_dir || ""),
+    ];
+    if (renamed.length) {
+      lines.push(h("p", { class: "muted" }, "同名且内容不同，已另存："));
+      for (const it of renamed.slice(0, 8)) lines.push(h("div", { class: "path" }, (it.filename || "") + " → " + (it.detail || "")));
+      if (renamed.length > 8) lines.push(h("p", { class: "muted" }, "还有 " + (renamed.length - 8) + " 个。"));
+    }
+    if (failed.length) {
+      lines.push(h("p", { class: "muted" }, "没有复制："));
+      for (const it of failed.slice(0, 6)) lines.push(h("div", { class: "path" }, (it.filename || "图片") + " · " + (it.detail || "失败")));
+    }
+    lines.push(h("p", {}, "原文件没有改动。"));
+    showDialog(h("div", { class: "scrim", id: "exportResult" },
+      h("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
+        h("h2", {}, "导出结果"),
+        ...lines,
+        h("div", { class: "actions" }, h("button", { type: "button", class: "btn primary", onclick: closeDialog }, "好")),
+      ),
+    ));
+  }
+
   async function enterShares() {
     state.view = "shares";
     renderNav();
@@ -879,9 +1116,15 @@
     renderNav();
     main.replaceChildren(h("div", { class: "settings" }, h("p", { class: "muted" }, "正在读取设置…")));
     try {
-      const [settings, sources] = await Promise.all([api("/api/settings"), api("/api/sources")]);
+      const id = projectID();
+      const [settings, sources, unassigned] = await Promise.all([
+        api("/api/settings"),
+        id ? api("/api/sources?project_id=" + id) : Promise.resolve([]),
+        api("/api/sources?unassigned=1"),
+      ]);
       state.settings = settings;
-      state.sources = sources;
+      state.sources = sources || [];
+      state.unassigned = unassigned || [];
       if (state.view !== "settings") return;
       renderSettings();
     } catch (e) {
@@ -894,10 +1137,12 @@
     const http = host.http || {};
     const s3 = host.s3 || {};
     main.replaceChildren(h("div", { class: "settings" },
+      projectCard(),
       sourceCard(),
+      unassignedCard(),
       h("form", { class: "card", id: "hostForm", onsubmit: (e) => { e.preventDefault(); saveHost(); } },
         h("h2", {}, "图床"),
-        h("p", { class: "intro" }, "分享时读取原图并上传到这里，再把链接记到「已分享链接」。上传不移动、不复制、也不标记本地文件。"),
+        h("p", { class: "intro" }, "分享时读取原图并上传到这里，再把链接记到「已分享链接」。上传不移动原图，也不复制进项目目录，卡片上也不出现已分享。"),
         h("div", { class: "radios" },
           radio("mode", "", "先不配置", host.mode === "" || !host.mode),
           radio("mode", "http", "HTTP 上传", host.mode === "http"),
@@ -1027,19 +1272,60 @@
     } catch (e) { toast(e.message); }
   }
 
+  function projectCard() {
+    const p = state.activeProject;
+    if (!p) {
+      return h("section", { class: "card" },
+        h("h2", {}, "项目"),
+        h("p", { class: "intro" }, "先新建一个项目，或添加一个已有的项目文件夹。每个项目有自己的待看、落选和废片。"),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "btn primary", onclick: openCreateProject }, "新建项目"),
+          h("button", { type: "button", class: "btn", onclick: openAddProject }, "添加项目"),
+        ),
+      );
+    }
+    const name = h("input", { id: "renameProject", type: "text", value: p.name, spellcheck: "false" });
+    return h("section", { class: "card" },
+      h("h2", {}, "当前项目"),
+      h("p", { class: "intro" }, "导出时，图片会复制到下面这个目录。从回看台移除项目只删索引，不删除该目录里的文件，也不动原图。"),
+      field("名称", name),
+      h("div", { class: "path" }, p.dir || ""),
+      p.dir_missing ? h("p", { class: "muted" }, "这个目录现在不在。") : null,
+      h("div", { class: "actions" },
+        h("button", { type: "button", class: "btn", onclick: () => saveProjectName(name.value) }, "保存名称"),
+        h("button", { type: "button", class: "btn ghost", onclick: () => removeProject(p) }, "从回看台移除"),
+      ),
+    );
+  }
+
   function sourceCard() {
     return h("section", { class: "card" },
       h("h2", {}, "来源文件夹"),
-      h("p", { class: "intro" }, "来源是监视列表。扫描只读取图片，并记下路径。"),
+      h("p", { class: "intro" }, "来源挂在当前项目上，只作只读索引。扫描收录 png、jpg、jpeg、gif、webp、bmp、tif、tiff，不复制文件。"),
       h("div", { id: "sourceList" }, buildSourceRows()),
-      h("div", { class: "add-row" },
+      projectID() ? h("div", { class: "add-row" },
         h("input", { id: "newPath", type: "text", placeholder: "例如 D:\\ChatGPT\\images", spellcheck: "false" }),
         h("button", { type: "button", class: "btn", onclick: () => addSourcePath($("newPath").value) }, "添加"),
-        h("button", { type: "button", class: "btn ghost", onclick: () => loadBrowse("") }, "浏览…"),
-      ),
+        h("button", { type: "button", class: "btn ghost", onclick: () => loadBrowse("", "") }, "浏览…"),
+      ) : h("p", { class: "muted" }, "先选择项目，再添加来源。"),
       state.summary.missing ? h("div", { class: "actions" },
         h("button", { type: "button", class: "btn ghost", onclick: clearMissing }, "清除失效索引（" + state.summary.missing + "）"),
       ) : null,
+    );
+  }
+
+  function unassignedCard() {
+    if (!state.unassigned || !state.unassigned.length) return null;
+    return h("section", { class: "card" },
+      h("h2", {}, "尚未归入项目"),
+      h("p", { class: "intro" }, "这些文件夹是以前扫进来的，还没有放进任何一个项目。归入后，图会出现在当前项目的待看里。"),
+      h("div", {}, state.unassigned.map((s) => h("div", { class: "source-row" },
+        h("div", {},
+          h("div", { class: "path", title: s.path }, s.path),
+          h("div", { class: "muted" }, s.images + " 张"),
+        ),
+        h("button", { type: "button", class: "btn", onclick: () => attachSource(s) }, "归入当前项目"),
+      ))),
     );
   }
   function buildSourceRows() {
@@ -1053,7 +1339,7 @@
     ));
   }
   async function refreshSourceList() {
-    try { state.sources = await api("/api/sources"); } catch { return; }
+    await refreshSources();
     const list = $("sourceList");
     if (list) {
       const rows = buildSourceRows();
@@ -1068,9 +1354,10 @@
   }
   async function addSourcePath(path) {
     path = stripQuotes(path);
+    if (!projectID()) { toast("先新建或添加一个项目"); return; }
     if (!path) { toast("先填一个文件夹路径"); return; }
     try {
-      await api("/api/sources", { method: "POST", body: JSON.stringify({ path }) });
+      await api("/api/sources", { method: "POST", body: JSON.stringify({ path, project_id: projectID() }) });
       const input = $("newPath");
       if (input) input.value = "";
       toast("已添加来源，正在扫描");
@@ -1113,7 +1400,7 @@
     const dir = state.settings && state.settings.data_dir || "";
     return h("section", { class: "card" },
       h("h2", {}, "原图与数据"),
-      h("p", { class: "intro" }, "回看台只保存路径和分类。来源文件夹里的图片保持原样：扫描、落选、废片、分享都不改那些文件。缩略图写在下面这个数据目录里。"),
+      h("p", { class: "intro" }, "回看台只保存路径和分类。扫描、落选、废片、分享都不改原文件，也不会把它们复制进项目目录。只有在看图台里导出时才复制，而且不移动。缩略图写在下面这个数据目录里。"),
       h("div", { class: "path" }, dir),
       h("div", { class: "actions" },
         h("button", { type: "button", class: "btn ghost", onclick: () => copyText(dir).then(() => toast("已复制数据目录")).catch((e) => toast(e.message)) }, "复制数据目录"),
@@ -1122,7 +1409,46 @@
     );
   }
 
-  async function loadBrowse(path) {
+  async function saveProjectName(name) {
+    if (!projectID()) return;
+    try {
+      await api("/api/projects/" + projectID(), { method: "PATCH", body: JSON.stringify({ name }) });
+      toast("已保存名称");
+      await refreshSummary();
+      if (state.view === "settings") enterSettings();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function removeProject(p) {
+    const ok = await confirmModal({
+      title: "从回看台移除「" + p.name + "」",
+      body: "只删除这个项目的索引和分类。项目目录里已经导出的文件留在原地，来源里的原图也不会动。",
+      ok: "移除项目",
+    });
+    if (!ok) return;
+    try {
+      await api("/api/projects/" + p.id, { method: "DELETE" });
+      toast("已移除项目");
+      state.sourceId = 0;
+      await refreshSummary();
+      await refreshSources();
+      if (state.view === "review") enterReview(state.status);
+      else if (state.view === "settings") enterSettings();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function attachSource(s) {
+    if (!projectID()) { toast("先新建或添加一个项目"); return; }
+    try {
+      await api("/api/projects/" + projectID() + "/attach-source", { method: "POST", body: JSON.stringify({ source_id: s.id }) });
+      toast("已归入当前项目");
+      await refreshSummary();
+      if (state.view === "settings") enterSettings();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function loadBrowse(path, target) {
+    if (arguments.length > 1) state.browseTarget = target || "";
     try {
       state.browse = await api("/api/browse?path=" + encodeURIComponent(path || ""));
       state.browseOpen = true;
@@ -1151,7 +1477,15 @@
         ),
         h("div", { class: "actions" },
           h("button", { type: "button", class: "btn ghost", onclick: closeBrowse }, "取消"),
-          h("button", { type: "button", class: "btn primary", onclick: () => addSourcePath(data.path) }, "添加此文件夹"),
+          h("button", { type: "button", class: "btn primary", onclick: () => {
+            if (state.browseTarget) {
+              const input = $(state.browseTarget);
+              if (input) input.value = data.path || "";
+              closeBrowse();
+              return;
+            }
+            addSourcePath(data.path);
+          } }, state.browseTarget ? "使用此文件夹" : "添加此文件夹"),
         ),
       ),
     );
@@ -1167,7 +1501,8 @@
         h("h2", {}, "快捷键"),
         h("p", {}, "点击图片打开大图。选择模式、Ctrl/⌘ 点击或 Shift 连选可以一次处理多张。"),
         h("p", {}, "大图里：A 执行左侧动作并切到下一张，X 执行右侧动作，S 分享并复制，C 加入对比，1 看实际像素，Esc 关闭。"),
-        h("p", {}, "落选和废片只改分类。分享只上传并记下链接，卡片上不会出现已分享。"),
+        h("p", {}, "落选和废片只改分类。分享只上传并记下链接，卡片上不会出现已分享，也不会复制进项目目录。"),
+        h("p", {}, "导出在看图台的工具栏里。它把当前队列或选中的图复制到项目目录，不移动原文件。同名且内容不同会另存，不会覆盖。"),
         h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: closeHelp }, "知道了")),
       ),
     );
@@ -1182,6 +1517,7 @@
     if (e.key === "Escape") {
       if (state.confirmFinish) { state.confirmFinish(); e.preventDefault(); return; }
       if (state.browseOpen) { closeBrowse(); return; }
+      if (state.dialogClose) { closeDialog(); return; }
       if (state.helpOpen) { closeHelp(); return; }
       if (state.compareOpen) { closeCompare(); return; }
       if (state.lightbox) { closeLightbox(); return; }
@@ -1215,12 +1551,16 @@
       } catch (e) { toast(e.message); }
     };
     $("helpBtn").onclick = openHelp;
+    $("projectBtn").onclick = () => { refreshSummary().finally(openProjectMenu); };
     window.addEventListener("hashchange", onRoute);
     window.addEventListener("keydown", onKey);
     try {
       state.summary = await api("/api/summary");
+      state.activeProject = state.summary.active_project || null;
+      state.projects = await api("/api/projects");
       state.seenGen = state.summary.index_gen;
-      state.sources = await api("/api/sources");
+      await refreshSources();
+      renderProjectButton();
     } catch (e) {
       main.replaceChildren(emptyBlock("连不上回看台", e.message));
       return;

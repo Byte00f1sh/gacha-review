@@ -31,6 +31,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/summary", s.summary)
 	mux.HandleFunc("GET /api/scan", s.scanStatus)
 	mux.HandleFunc("POST /api/scan", s.scanStart)
+	mux.HandleFunc("GET /api/projects", s.listProjects)
+	mux.HandleFunc("POST /api/projects", s.createProject)
+	mux.HandleFunc("POST /api/projects/open", s.openProject)
+	mux.HandleFunc("PATCH /api/projects/{id}", s.renameProject)
+	mux.HandleFunc("DELETE /api/projects/{id}", s.deleteProject)
+	mux.HandleFunc("POST /api/projects/{id}/activate", s.activateProject)
+	mux.HandleFunc("POST /api/projects/{id}/export", s.exportProject)
+	mux.HandleFunc("POST /api/projects/{id}/attach-source", s.attachSource)
 	mux.HandleFunc("GET /api/sources", s.listSources)
 	mux.HandleFunc("POST /api/sources", s.addSource)
 	mux.HandleFunc("DELETE /api/sources/{id}", s.deleteSource)
@@ -78,8 +86,161 @@ func (s *Server) scanStart(w http.ResponseWriter, r *http.Request) {
 	s.summary(w, r)
 }
 
+func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
+	list, err := s.app.Projects()
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	if list == nil {
+		list = []db.Project{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+		Dir  string `json:"dir"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	p, err := s.app.CreateProject(body.Name, body.Dir)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) openProject(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+		Dir  string `json:"dir"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	p, err := s.app.OpenProject(body.Dir, body.Name)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) renameProject(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	p, err := s.app.RenameProject(id, body.Name)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	if err := s.app.DeleteProject(id); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) activateProject(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	p, err := s.app.ActivateProject(id)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) exportProject(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		IDs    []int64 `json:"ids"`
+		Status string  `json:"status"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	res, err := s.app.ExportProject(id, body.IDs, body.Status)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) attachSource(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		SourceID int64 `json:"source_id"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	if err := s.app.AttachSource(id, body.SourceID); err != nil {
+		s.writeAppErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) listSources(w http.ResponseWriter, r *http.Request) {
-	list, err := s.app.DB.ListSources()
+	q := r.URL.Query()
+	var (
+		list []db.Source
+		err  error
+	)
+	switch {
+	case q.Get("unassigned") == "1":
+		list, err = s.app.DB.ListUnassignedSources()
+	case q.Get("project_id") != "":
+		pid, convErr := strconv.ParseInt(q.Get("project_id"), 10, 64)
+		if convErr != nil || pid <= 0 {
+			s.writeAppErr(w, &bench.UserError{Status: http.StatusBadRequest, Msg: "项目编号不对"})
+			return
+		}
+		list, err = s.app.DB.ListProjectSources(pid)
+	default:
+		list, err = s.app.DB.ListSources()
+	}
 	if err != nil {
 		s.writeAppErr(w, err)
 		return
@@ -92,13 +253,14 @@ func (s *Server) listSources(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) addSource(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Path string `json:"path"`
+		Path      string `json:"path"`
+		ProjectID int64  `json:"project_id"`
 	}
 	if err := readJSON(w, r, &body); err != nil {
 		s.writeAppErr(w, err)
 		return
 	}
-	src, err := s.app.AddSource(body.Path)
+	src, err := s.app.AddSource(body.Path, body.ProjectID)
 	if err != nil {
 		s.writeAppErr(w, err)
 		return
@@ -135,6 +297,9 @@ func (s *Server) listImages(w http.ResponseWriter, r *http.Request) {
 	lq.Offset, _ = strconv.Atoi(q.Get("offset"))
 	if sid := q.Get("source_id"); sid != "" {
 		lq.SourceID, _ = strconv.ParseInt(sid, 10, 64)
+	}
+	if pid := q.Get("project_id"); pid != "" {
+		lq.ProjectID, _ = strconv.ParseInt(pid, 10, 64)
 	}
 	items, total, err := s.app.ListImages(lq)
 	if err != nil {
@@ -179,7 +344,11 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) clearMissing(w http.ResponseWriter, r *http.Request) {
-	n, err := s.app.ClearMissing()
+	var projectID int64
+	if raw := r.URL.Query().Get("project_id"); raw != "" {
+		projectID, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	n, err := s.app.ClearMissing(projectID)
 	if err != nil {
 		s.writeAppErr(w, err)
 		return
@@ -396,7 +565,7 @@ func writeSVG(w http.ResponseWriter, text string) {
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640"><rect width="100%%" height="100%%" fill="#141210"/><text x="320" y="330" fill="#a79e93" font-size="28" text-anchor="middle" font-family="sans-serif">%s</text></svg>`, xmlEscape(text))
+	_, _ = fmt.Fprintf(w, `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640"><rect width="100%%" height="100%%" fill="#111111"/><text x="320" y="330" fill="#9a9a9a" font-size="28" text-anchor="middle" font-family="sans-serif">%s</text></svg>`, xmlEscape(text))
 }
 
 func xmlEscape(s string) string {

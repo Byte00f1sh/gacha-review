@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 var (
 	ErrMissing = errors.New("missing file")
@@ -24,16 +24,19 @@ var (
 )
 
 type Summary struct {
-	Version    string         `json:"version"`
-	Counts     map[string]int `json:"counts"`
-	Missing    int            `json:"missing"`
-	Shares     int            `json:"shares"`
-	Sources    int            `json:"sources"`
-	Scanning   bool           `json:"scanning"`
-	IndexGen   int64          `json:"index_gen"`
-	ScanError  string         `json:"scan_error"`
-	ScanSeen   int            `json:"scan_seen"`
-	LastScanAt int64          `json:"last_scan_at"`
+	Version           string         `json:"version"`
+	Counts            map[string]int `json:"counts"`
+	Missing           int            `json:"missing"`
+	Shares            int            `json:"shares"`
+	Sources           int            `json:"sources"`
+	Projects          int            `json:"projects"`
+	UnassignedSources int            `json:"unassigned_sources"`
+	ActiveProject     *db.Project    `json:"active_project"`
+	Scanning          bool           `json:"scanning"`
+	IndexGen          int64          `json:"index_gen"`
+	ScanError         string         `json:"scan_error"`
+	ScanSeen          int            `json:"scan_seen"`
+	LastScanAt        int64          `json:"last_scan_at"`
 }
 
 type scanState struct {
@@ -167,7 +170,16 @@ func (a *App) noteChange() {
 }
 
 func (a *App) Summary() (Summary, error) {
-	counts, missing, err := a.DB.Counts()
+	active, err := a.ActiveProject()
+	if err != nil {
+		return Summary{}, err
+	}
+	var activePtr *db.Project
+	if active.ID != 0 {
+		cp := active
+		activePtr = &cp
+	}
+	counts, missing, err := a.DB.Counts(active.ID)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -179,29 +191,63 @@ func (a *App) Summary() (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
+	projects, err := a.DB.ListProjects()
+	if err != nil {
+		return Summary{}, err
+	}
+	sourceCount := 0
+	unassigned := 0
+	for _, s := range sources {
+		if s.ProjectID == 0 {
+			unassigned++
+			continue
+		}
+		if active.ID != 0 && s.ProjectID == active.ID {
+			sourceCount++
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return Summary{
-		Version:    Version,
-		Counts:     counts,
-		Missing:    missing,
-		Shares:     shares,
-		Sources:    len(sources),
-		Scanning:   a.st.running,
-		IndexGen:   a.st.gen,
-		ScanError:  a.st.err,
-		ScanSeen:   a.st.seen,
-		LastScanAt: a.st.last,
+		Version:           Version,
+		Counts:            counts,
+		Missing:           missing,
+		Shares:            shares,
+		Sources:           sourceCount,
+		Projects:          len(projects),
+		UnassignedSources: unassigned,
+		ActiveProject:     activePtr,
+		Scanning:          a.st.running,
+		IndexGen:          a.st.gen,
+		ScanError:         a.st.err,
+		ScanSeen:          a.st.seen,
+		LastScanAt:        a.st.last,
 	}, nil
 }
 
-func (a *App) AddSource(p string) (db.Source, error) {
+func (a *App) AddSource(p string, projectID int64) (db.Source, error) {
+	if projectID == 0 {
+		active, err := a.ActiveProject()
+		if err != nil {
+			return db.Source{}, err
+		}
+		projectID = active.ID
+	}
+	if projectID == 0 {
+		return db.Source{}, ue(400, "先新建或添加一个项目，再把来源文件夹放进项目。")
+	}
+	if _, err := a.DB.GetProject(projectID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return db.Source{}, ue(400, "项目不存在")
+		}
+		return db.Source{}, err
+	}
 	abs, err := cleanExistingDir(p)
 	if err != nil {
 		return db.Source{}, err
 	}
-	if a.inData(abs) {
-		return db.Source{}, ue(400, "回看台的数据目录不能当作来源。")
+	if err := a.assertSourceAllowed(abs); err != nil {
+		return db.Source{}, err
 	}
 	absCanon, err := canon(abs)
 	if err != nil {
@@ -217,7 +263,7 @@ func (a *App) AddSource(p string) (db.Source, error) {
 			return db.Source{}, ue(409, "这个文件夹已经添加过。")
 		}
 	}
-	src, err := a.DB.AddSource(abs)
+	src, err := a.DB.AddSource(abs, projectID)
 	if db.IsUnique(err) {
 		return db.Source{}, ue(409, "这个文件夹已经添加过。")
 	}
@@ -241,8 +287,15 @@ func (a *App) RemoveSource(id int64) error {
 	return nil
 }
 
-func (a *App) ClearMissing() (int, error) {
-	ids, err := a.DB.MissingIDs()
+func (a *App) ClearMissing(projectID int64) (int, error) {
+	if projectID == 0 {
+		active, err := a.ActiveProject()
+		if err != nil {
+			return 0, err
+		}
+		projectID = active.ID
+	}
+	ids, err := a.DB.MissingIDs(projectID)
 	if err != nil {
 		return 0, err
 	}

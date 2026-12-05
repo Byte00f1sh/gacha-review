@@ -1,10 +1,10 @@
 # 抽卡回看台
 
-**Gacha Review** is a local gallery for reviewing AI gacha / roll images. Pictures already sit on disk — typically downloads from an online GPT Image session — and this app helps you decide what to share, what to keep as a runner-up, and what was an obvious miss. It does not copy, move, delete, or rewrite those files.
+**Gacha Review** is a local gallery for reviewing AI gacha / roll images. Pictures already sit on disk — typically downloads from an online GPT Image session — and this app helps you decide what to share, what to keep as a runner-up, and what was an obvious miss. Review is split into projects. Browsing and classifying only record paths. Copying into a project folder happens only when you explicitly export, and originals stay where they are.
 
-本地的生成图回看台。图已经在磁盘上（例如本机 ChatGPT 客户端留下的 GPT Image 文件），这个程序负责快速过一遍：哪些拿去分享，哪些算落选留下，哪些是废片。
+本地的生成图回看台。图已经在磁盘上（例如本机 ChatGPT 客户端留下的 GPT Image 文件），这个程序负责按项目过一遍：哪些拿去分享，哪些算落选留下，哪些是废片，哪些要复制进项目目录。
 
-它是回看台，不是相册管理器，也不是画布或工作流。
+它是回看台，不是相册管理器，也不是画布或工作流。浏览、分类、添加来源都只记路径。只有在看图台里点「导出」，才会把图复制到该项目的目录。
 
 ## 运行
 
@@ -39,25 +39,45 @@ go run . -data D:\gacha-bench-data
 
 监听地址默认是本机回环。图床密钥和索引都在数据目录的 `gacha.db` 里，不进这个仓库。
 
-## v1 功能
+## 项目
 
-- **多个来源文件夹。** 来源是监视列表和路径索引。扫描收录 png、jpg、jpeg、gif、webp、bmp、tif、tiff，大约每 45 秒再扫一遍，也可以手动点「扫描」。
+回看按项目分开。每个项目有自己的待看、落选、废片，图不会堆进一个全局列表。
+
+- **新建项目。** 填名称，并指定项目目录。这个目录是以后导出的目的地。如果这一层文件夹还不存在，程序只创建它，不会去动里面的图。
+- **添加项目。** 打开一个已经存在的文件夹。这台回看台如果已经记过这个目录，就回到原来的项目；否则用文件夹名新建一条项目记录。添加不会扫描这个目录里的图，也不会把已导出的副本收进待看。
+- **来源文件夹。** 仍然是只读索引，挂在当前项目上，可以有多个。扫描收录 png、jpg、jpeg、gif、webp、bmp、tif、tiff，大约每 45 秒再扫一遍，也可以手动点「扫描」。来源不能是项目目录，也不能把项目目录包在里面，免得导出的副本被当成新图扫回来。
 - **虚拟分类。** 待看、落选、废片都写在本地数据库里，按原始路径归类，不搬文件。
+
+顶栏可以在项目之间切换。从回看台移除一个项目，只删本机索引，不删除项目目录里的文件，也不动原图。
+
+## 导出
+
+导出是看图台里的明确动作。选中图片时复制选中的那些；没有选中时，复制当前列表里的图，筛选后的结果也算在内。
+
+- 只复制，不移动。原文件留在原来的路径，内容和修改时间都不变。
+- 文件按原文件名放进项目目录，不保留来源里的子文件夹。
+- 目标里如果已经有同名文件，而且内容和原图一致，就跳过，不重写。
+- 同名但内容不同时，另存为「文件名 (2)」「文件名 (3)」，不覆盖已经在那里的文件。
+- 结果会写明复制了多少、另存了多少、跳过了多少。分享不会把图复制进项目目录。
+
+## 其他
+
 - **一键分享。** 读取原图，上传到可配置的 HTTP（multipart）或 S3 兼容图床，复制链接，并记入单独的「已分享链接」。分享不改变分类，卡片上也不出现已分享。
-- **原图保持原样。** 程序不复制、不移动、不删除、不改写来源文件，也不把废片送进回收站。
-- **缩略图只在数据目录。** 需要预览时生成的缩略图，以及分享记录用的小图，都写在本程序自己的数据目录里。
+- **原图保持原样。** 除了上面的导出复制，程序不移动、不删除、不改写来源文件，也不把废片送进回收站。
+- **缩略图只在数据目录。** 需要预览时生成的缩略图，以及分享记录用的小图，都写在本程序自己的数据目录里，不会写到来源旁边。
 
 文件里如果嵌了提示词（PNG 文本块，或 JPEG / WebP 的 EXIF 描述），大图侧栏会显示。很多 GPT Image 下载没有这段信息。
 
-## 三种整理
+## 回看动作
 
 | 动作 | 在回看台里 | 磁盘上的文件 |
 | --- | --- | --- |
 | 落选 | 从待看移到「落选」 | 留在原路径 |
 | 废片 | 从待看移到「废片」 | 留在原路径 |
-| 分享并复制 | 上传图床，把链接记到「已分享链接」，并复制到剪贴板 | 留在原路径 |
+| 分享并复制 | 上传图床，把链接记到「已分享链接」，并复制到剪贴板 | 留在原路径，不进项目目录 |
+| 导出 | 把当前列表或选中的图复制到该项目的目录 | 原路径不动；项目目录里多一份副本 |
 
-满意的图可以分享后继续留在待看。
+满意的图可以分享后继续留在待看，也可以再导出到项目目录。
 
 大图里可以用方向键翻页。`A` / `X` 做当前队列的两个分类动作并切到下一张，`S` 分享，`C` 加入对比，`1` 看实际像素。对比最多 4 张。选择模式、Ctrl/⌘ 点击或 Shift 连选可以一次处理多张。
 
